@@ -151,6 +151,35 @@ def compute_stats(rows):
     return s
 
 
+def vendor_summary(items, rows):
+    """One entry per vendor block in the input, plus any manual-record vendor.
+
+    Active vendors (items bought in Aug 2026) carry spend/items/upItems/extra.
+    Vendors with no Aug 2026 purchases keep zeros and their 2025 figures, so the
+    summary shows all vendors and explicitly marks the inactive ones.
+    """
+    summ = {}
+    for it in items:
+        v = summ.setdefault(it['vendor'], {'account': it['account'] or '', 'spend': 0.0,
+                                           'items': 0, 'upItems': 0, 'extra': 0.0,
+                                           'spend2025': 0.0, 'items2025': 0})
+        if not v['account']:
+            v['account'] = it['account'] or ''
+        v['spend2025'] += it['p1']
+        if it['q1'] > 0:
+            v['items2025'] += 1
+    for r in rows:
+        v = summ.setdefault(r['vendor'], {'account': r['account'], 'spend': 0.0,
+                                          'items': 0, 'upItems': 0, 'extra': 0.0,
+                                          'spend2025': 0.0, 'items2025': 0})
+        v['spend'] += r['purchase']
+        v['items'] += 1
+        if r['remarks'] == 'Loss':
+            v['upItems'] += 1
+            v['extra'] += -r['pl']
+    return summ
+
+
 OUTPUT_HEADERS = ['Vendor Account', 'Vendor Name', 'Item number', 'Product name',
                   'Quantity', 'Unit', 'Purchase', 'Price in Aug 2026', 'Price in 2025',
                   'Difference', 'Profit/Loss', 'Percentage', 'Remarks']
@@ -165,8 +194,28 @@ def output_aoa(rows):
     return aoa
 
 
-def build_xlsx(rows, path):
+def _style_header(ws, ncols, row=1):
+    from openpyxl.styles import Alignment, Font, PatternFill
+    fill = PatternFill('solid', fgColor='1F4E78')
+    font = Font(bold=True, color='FFFFFF')
+    for c in range(1, ncols + 1):
+        cell = ws.cell(row=row, column=c)
+        cell.fill = fill
+        cell.font = font
+        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    ws.row_dimensions[row].height = 30
+
+
+MONEY_FMT = '#,##0.00_);[Red](#,##0.00)'
+QTY_FMT = '#,##0.##'
+PCT_FMT = '0.0%'
+REMARK_COLORS = {'Loss': 'C00000', 'Profit': '008000', 'No change': '808080',
+                 'No 2025 comparison': '808080'}
+
+
+def build_xlsx(rows, path, summary=None, period1='2025', period2='Aug 2026'):
     from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font
     wb = Workbook()
     ws = wb.active
     ws.title = 'output'
@@ -175,4 +224,40 @@ def build_xlsx(rows, path):
     widths = [14, 42, 12, 52, 10, 7, 12, 15, 12, 11, 12, 11, 19]
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[chr(64 + i)].width = w
+    _style_header(ws, len(OUTPUT_HEADERS))
+    ws.freeze_panes = 'A2'
+    ws.auto_filter.ref = 'A1:%s%d' % (chr(64 + len(OUTPUT_HEADERS)), max(1, len(rows) + 1))
+    for i, r in enumerate(rows, start=2):
+        ws.cell(row=i, column=5).number_format = QTY_FMT
+        for col in (7, 8, 9, 10, 11):
+            ws.cell(row=i, column=col).number_format = MONEY_FMT
+        ws.cell(row=i, column=12).number_format = PCT_FMT
+        ws.cell(row=i, column=4).alignment = Alignment(wrap_text=True, vertical='top')
+        rem = ws.cell(row=i, column=13)
+        color = REMARK_COLORS.get(r['remarks'])
+        if color:
+            rem.font = Font(color=color, bold=r['remarks'] in ('Loss', 'Profit'))
+    if summary is not None:
+        ws2 = wb.create_sheet('Summary')
+        ws2.append(['Vendor Account', 'Vendor Name', 'Items bought ' + period2,
+                    'Spend ' + period2, 'Items up vs ' + period1,
+                    'Extra cost vs ' + period1, 'Spend ' + period1, 'Note'])
+        ordered = sorted(summary.items(),
+                         key=lambda kv: (kv[1]['items'] == 0, -kv[1]['spend'], kv[0]))
+        for name, v in ordered:
+            note = '' if v['items'] else 'No ' + period2 + ' purchases'
+            ws2.append([v['account'], name, v['items'] or None, v['spend'] or None,
+                        v['upItems'] or None, v['extra'] or None,
+                        v['spend2025'] or None, note])
+        for i, w in enumerate([14, 42, 16, 15, 15, 16, 15, 22], 1):
+            ws2.column_dimensions[chr(64 + i)].width = w
+        _style_header(ws2, 8)
+        ws2.freeze_panes = 'A2'
+        ws2.auto_filter.ref = 'A1:H%d' % (len(ordered) + 1)
+        for i in range(2, len(ordered) + 2):
+            for col in (4, 6, 7):
+                ws2.cell(row=i, column=col).number_format = MONEY_FMT
+            ws2.cell(row=i, column=2).alignment = Alignment(wrap_text=True, vertical='top')
+            if ws2.cell(row=i, column=8).value:
+                ws2.cell(row=i, column=8).font = Font(color='808080', italic=True)
     wb.save(path)

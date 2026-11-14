@@ -58,6 +58,7 @@ function loadAnalysis(payload) {
   state.stats = payload.stats;
   state.records = payload.records || [];
   state.sourceName = payload.source;
+  state.vendorSummary = payload.vendorSummary || {};
   state.period1 = payload.period1;
   state.period2 = payload.period2;
   state.sortCol = -1; state.sortDir = 1;
@@ -186,9 +187,12 @@ document.getElementById('emptyAddBtn').addEventListener('click', function () {
 function renderKpis() {
   var s = state.stats;
   var vendorCount = Object.keys(s.vendors).length;
+  var vendorNote = s.vendorsTotal && s.vendorsTotal !== vendorCount
+    ? s.itemCount + ' items · ' + s.vendorsActive + ' of ' + s.vendorsTotal + ' vendors bought in Aug'
+    : s.itemCount + ' items · ' + vendorCount + ' vendors';
   var cards = [
     { label: 'August 2026 spend', value: inrShort(s.totalSpend),
-      note: s.itemCount + ' items · ' + vendorCount + ' vendors' },
+      note: vendorNote },
     { label: 'Extra cost from price increases', value: inrShort(s.extraCost), neg: true,
       note: 'vs the same quantities at 2025 prices' },
     { label: 'Items that cost more', value: s.upCount + ' of ' + s.comparableCount,
@@ -228,14 +232,20 @@ var CRIT_LABELS = { spend: 'August 2026 spend', extra: 'cost above 2025 level', 
 function renderVendors() {
   var s = state.stats;
   var crit = state.vcrit;
-  var names = Object.keys(s.vendors).sort(function (a, b) { return s.vendors[b][crit] - s.vendors[a][crit]; });
+  var summary = state.vendorSummary || s.vendors;
+  var active = Object.keys(summary).filter(function (n) { return summary[n].items > 0; });
+  var inactive = Object.keys(summary).filter(function (n) { return !summary[n].items; }).sort();
+  var names = active.sort(function (a, b) { return summary[b][crit] - summary[a][crit]; });
   var shown = names.slice(0, 20);
-  document.getElementById('vendorCount').textContent = names.length + ' vendors in this data · showing ' +
-    shown.length + (names.length > 20 ? ' (top 20 by ' + CRIT_LABELS[crit] + ')' : ' · ranked by ' + CRIT_LABELS[crit]);
-  var max = shown.length ? s.vendors[shown[0]][crit] : 1;
+  var total = names.length + inactive.length;
+  document.getElementById('vendorCount').textContent = total + ' vendors in this data · ' +
+    names.length + ' with Aug 2026 purchases' +
+    (names.length > 20 ? ' · showing top 20 by ' + CRIT_LABELS[crit] : ' · ranked by ' + CRIT_LABELS[crit]) +
+    (inactive.length ? ' · ' + inactive.length + ' with no Aug purchases' : '');
+  var max = shown.length ? summary[shown[0]][crit] : 1;
   if (!(max > 0)) max = 1;
-  document.querySelector('#vendorTable tbody').innerHTML = shown.map(function (n, i) {
-    var v = s.vendors[n];
+  var html = shown.map(function (n, i) {
+    var v = summary[n];
     var ranked = crit === 'spend' ? '₹' + inr(v.spend, 0) : (crit === 'extra' ? (v.extra > 0 ? '₹' + inr(v.extra, 0) : '—') : v[crit]);
     return '<tr><td>' + (i + 1) + '</td><td>' + esc(n) + '<br><span style="color:var(--muted);font-size:12px">' + v.account + '</span></td>' +
       '<td class="num">₹' + inr(v.spend, 0) + '</td>' +
@@ -244,6 +254,15 @@ function renderVendors() {
       '<td class="num ' + (v.extra > 0 ? 'neg' : '') + '">' + (v.extra > 0 ? '₹' + inr(v.extra, 0) : '—') + '</td>' +
       '<td class="bar-cell"><div class="bar" style="width:' + Math.max(2, v[crit] / max * 100) + '%"></div>' +
       '<span style="font-size:12px;color:var(--muted)">' + ranked + '</span></td></tr>';
+  }).join('');
+  html += inactive.map(function (n) {
+    var v = summary[n];
+    return '<tr><td>—</td><td>' + esc(n) + '<br><span style="color:var(--muted);font-size:12px">' + v.account + '</span></td>' +
+      '<td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>' +
+      '<td class="bar-cell"><span style="font-size:12px;color:var(--muted);font-style:italic">No Aug 2026 purchases' +
+      (v.spend2025 > 0 ? ' · ' + '₹' + inr(v.spend2025, 0) + ' in 2025' : '') + '</span></td></tr>';
+  }).join('');
+  document.querySelector('#vendorTable tbody').innerHTML = html;
   }).join('');
 }
 Array.prototype.forEach.call(document.querySelectorAll('.vchip'), function (chip) {

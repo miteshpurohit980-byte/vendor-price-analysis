@@ -21,7 +21,7 @@ import os
 from flask import Flask, jsonify, request, send_file, send_from_directory, session
 
 from transform import (build_xlsx, compute_rows, compute_stats, parse_input_aoa,
-                       validate_record)
+                       validate_record, vendor_summary)
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 FRONTEND = os.path.normpath(os.path.join(BASE, '..', 'frontend'))
@@ -92,12 +92,18 @@ def current_rows():
 
 def analysis_payload():
     rows, ds = current_rows()
+    items = ds['items'] if ds else []
+    stats = compute_stats(rows)
+    summary = vendor_summary(items, rows)
+    stats['vendorsTotal'] = len(summary)
+    stats['vendorsActive'] = sum(1 for v in summary.values() if v['items'] > 0)
     return {
         'source': ds['source'] if ds else None,
         'period1': ds.get('period1', PERIOD1) if ds else PERIOD1,
         'period2': ds.get('period2', PERIOD2) if ds else PERIOD2,
         'rows': rows,
-        'stats': compute_stats(rows),
+        'stats': stats,
+        'vendorSummary': summary,
         'records': load_records(),
     }
 
@@ -202,7 +208,8 @@ def download():
     if not rows:
         return jsonify({'error': 'nothing to export yet'}), 400
     tmp = os.path.join(BASE, 'data', 'export.xlsx')
-    build_xlsx(rows, tmp)
+    items = ds['items'] if ds else []
+    build_xlsx(rows, tmp, summary=vendor_summary(items, rows))
     return send_file(tmp, as_attachment=True,
                      download_name='Vendor_Price_Analysis_Aug2026_vs_2025.xlsx',
                      mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
