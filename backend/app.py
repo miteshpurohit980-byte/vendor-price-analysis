@@ -30,6 +30,12 @@ RECORDS_FILE = os.path.join(BASE, 'data', 'records.json')
 
 app = Flask(__name__, static_folder=FRONTEND, static_url_path='')
 app.secret_key = os.environ.get('SECRET_KEY', 'dev-only-change-me')
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE') == '1',
+    PERMANENT_SESSION_LIFETIME=28800,
+)
 APP_USER = os.environ.get('APP_USER', 'admin')
 APP_PASS = os.environ.get('APP_PASS', 'admin123')
 

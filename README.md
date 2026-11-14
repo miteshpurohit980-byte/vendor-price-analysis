@@ -76,3 +76,17 @@ scripts/
 - Percentage = Difference / 2025 price.
 - Remarks: Loss = price up, Profit = price down, No change,
   "No 2025 comparison" = item has no 2025 purchase record in this data.
+
+## Deploying (example: Render free tier)
+
+The demo can be hosted as a single web service:
+
+- Build command: `pip install -r backend/requirements.txt`
+- Start command: `gunicorn --chdir backend app:app --bind 0.0.0.0:$PORT`
+- Environment variables: `SECRET_KEY` (strong random value), `APP_USER`,
+  `APP_PASS` (strong password - do NOT use the defaults online), and
+  `COOKIE_SECURE=1` (HTTPS only).
+- Free-tier note: the service sleeps when idle and local files do not
+  survive restarts, so uploaded data/manual records can be lost - upload
+  the workbook again after a restart. This is a demo, not production
+  hosting.
