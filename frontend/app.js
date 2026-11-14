@@ -263,7 +263,6 @@ function renderVendors() {
       (v.spend2025 > 0 ? ' · ' + '₹' + inr(v.spend2025, 0) + ' in 2025' : '') + '</span></td></tr>';
   }).join('');
   document.querySelector('#vendorTable tbody').innerHTML = html;
-  }).join('');
 }
 Array.prototype.forEach.call(document.querySelectorAll('.vchip'), function (chip) {
   chip.addEventListener('click', function () {
