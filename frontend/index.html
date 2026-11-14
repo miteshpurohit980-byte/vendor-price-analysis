@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Vendor Price Analysis - August 2026 vs 2025</title>
+<style>
+  :root {
+    --ink: #0f172a; --muted: #64748b; --line: #e2e8f0; --bg: #f1f5f9;
+    --card: #ffffff; --accent: #1d4ed8; --accent-ink: #ffffff;
+    --bad: #b91c1c; --good: #15803d; --warn-bg: #fef2f2; --ok-bg: #f0fdf4;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+         background: var(--bg); color: var(--ink); font-size: 14px; line-height: 1.45; }
+  button { font: inherit; cursor: pointer; }
+
+  /* ---------- login ---------- */
+  #loginView { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .login-card { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+                padding: 36px 32px; width: 100%; max-width: 380px; box-shadow: 0 10px 30px rgba(15,23,42,.08); }
+  .login-card h1 { font-size: 20px; font-weight: 700; }
+  .login-card .sub { color: var(--muted); margin: 6px 0 24px; font-size: 13px; }
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 5px;
+                 text-transform: uppercase; letter-spacing: .04em; }
+  .field input { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+  .field input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
+  #loginError { display: none; color: var(--bad); font-size: 13px; margin-bottom: 12px; }
+  .btn { border: 1px solid var(--line); background: var(--card); color: var(--ink);
+         padding: 9px 16px; border-radius: 8px; font-weight: 600; }
+  .btn:hover { background: #f8fafc; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn.primary:hover { background: #1e40af; }
+  .btn.block { width: 100%; }
+  .hint { margin-top: 18px; font-size: 12px; color: var(--muted); text-align: center; }
+  .hint code { background: var(--bg); padding: 1px 6px; border-radius: 4px; }
+
+  /* ---------- app shell ---------- */
+  #appView { display: none; }
+  .topbar { background: var(--card); border-bottom: 1px solid var(--line); padding: 14px 24px;
+            display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+            position: sticky; top: 0; z-index: 20; }
+  .topbar .title h1 { font-size: 17px; font-weight: 700; }
+  .topbar .title p { font-size: 12px; color: var(--muted); }
+  .topbar .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 24px; }
+  section { margin-bottom: 28px; }
+  h2 { font-size: 15px; font-weight: 700; margin-bottom: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; }
+
+  /* KPI cards */
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+  .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .kpi .label { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .kpi .value { font-size: 24px; font-weight: 700; margin-top: 6px; }
+  .kpi .value.neg { color: var(--bad); }
+  .kpi .note { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  /* takeaways */
+  .takeaways li { margin: 0 0 10px 18px; }
+  .takeaways strong { font-weight: 700; }
+
+  /* tables */
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+       background: #f8fafc; position: sticky; top: 0; }
+  td.num, th.num { text-align: right; }
+  .neg { color: var(--bad); }
+  .pos { color: var(--good); }
+  .bar-cell { min-width: 140px; }
+  .bar { height: 8px; border-radius: 4px; background: var(--accent); }
+  .bar.red { background: var(--bad); }
+  .table-scroll { overflow: auto; max-height: 560px; border: 1px solid var(--line); border-radius: 10px; }
+  .sortable { cursor: pointer; user-select: none; }
+  .sortable:hover { color: var(--ink); }
+
+  /* movement bar */
+  .movebar { display: flex; height: 26px; border-radius: 6px; overflow: hidden; margin: 10px 0 8px; }
+  .movebar div { display: flex; align-items: center; justify-content: center; color: #fff; font-size: 12px; font-weight: 600; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+  .legend b { color: var(--ink); }
+
+  /* grid controls */
+  .grid-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  .grid-controls input[type=search] { padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px;
+                                      font: inherit; min-width: 240px; flex: 1; max-width: 380px; }
+  .chip { border: 1px solid var(--line); background: var(--card); border-radius: 999px;
+          padding: 6px 14px; font-size: 13px; font-weight: 600; color: var(--muted); }
+  .chip.active { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .row-count { font-size: 12px; color: var(--muted); margin-left: auto; }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .pill.loss { background: var(--warn-bg); color: var(--bad); }
+  .pill.profit { background: var(--ok-bg); color: var(--good); }
+  .pill.flat { background: #f1f5f9; color: var(--muted); }
+  .pill.new { background: #eff6ff; color: var(--accent); }
+  td.product { white-space: normal; min-width: 240px; max-width: 340px; }
+
+  .addform .af-row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .addform .field { flex: 1; min-width: 150px; }
+  .addform select { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; background: #fff; }
+  .added-item { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border: 1px solid var(--line);
+                border-radius: 8px; margin-bottom: 6px; font-size: 13px; background: #f8fafc; }
+  .added-item .del { margin-left: auto; color: var(--bad); border: none; background: none; font-weight: 600; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin-right: 5px; }
+  details { font-size: 13px; }
+  details summary { cursor: pointer; font-weight: 700; font-size: 14px; }
+  details ul { margin: 12px 0 4px 20px; }
+  details li { margin-bottom: 8px; }
+  details code { background: var(--bg); padding: 1px 6px; border-radius: 4px; font-size: 12px; }
+
+  footer { color: var(--muted); font-size: 12px; padding: 0 24px 32px; max-width: 1240px; margin: 0 auto; }
+  #loadNote { color: var(--good); font-size: 12px; margin-left: 8px; }
+  @media (max-width: 640px) {
+    .wrap { padding: 16px; }
+    .topbar { padding: 12px 16px; }
+    .kpi .value { font-size: 20px; }
+  }
+
+.btn:disabled { opacity: .45; cursor: default; }
+#emptyState p { color: var(--muted); font-size: 14px; line-height: 1.55; margin: 0 0 16px; max-width: 560px; }
+#emptyState .btn { text-decoration: none; }
+</style>
+</head>
+<body>
+
+<div id="loginView">
+  <form class="login-card" id="loginForm" autocomplete="off">
+    <h1>Vendor Price Analysis</h1>
+    <p class="sub">Purchase dashboard &middot; August 2026 compared with FY 2025</p>
+    <div class="field">
+      <label for="username">Username</label>
+      <input id="username" type="text" required>
+    </div>
+    <div class="field">
+      <label for="password">Password</label>
+      <input id="password" type="password" required>
+    </div>
+    <div id="loginError">Incorrect username or password.</div>
+    <button class="btn primary block" type="submit">Sign in</button>
+    <p class="hint">Demo access &middot; <code>admin</code> / <code>admin123</code></p>
+    <p class="hint">Demo gate for presentation only - this check runs in the browser and does not secure the data.</p>
+  </form>
+</div>
+
+<div id="appView">
+  <div class="topbar">
+    <div class="title">
+      <h1>Vendor Price Analysis</h1>
+      <p id="periodLine">August 2026 purchases compared with FY 2025 prices</p>
+    </div>
+    <div class="actions">
+      <label class="btn" for="fileInput" style="display:inline-block">Load new input file</label>
+      <input id="fileInput" type="file" accept=".xlsx,.xls" style="display:none">
+      <button class="btn" id="downloadBtn">Download Excel</button>
+      <button class="btn" id="logoutBtn">Log out</button>
+    </div>
+  </div>
+
+  <div class="wrap">
+    <section class="card" id="emptyState">
+      <h2>Start by adding data</h2>
+      <p>Nothing is loaded yet. Upload the vendor/item workbook to build the full comparison (uploading again replaces the loaded workbook; your manual records are kept),
+         or enter a few purchase records by hand - the output grid, dashboard and Excel
+         download all update from whatever you add.</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <label class="btn primary" for="fileInput" style="display:inline-block">Upload input workbook (.xlsx)</label>
+        <button class="btn" id="emptyAddBtn" type="button">Add records manually</button>
+      </div>
+    </section>
+
+    <div id="dataView">
+    <section class="kpis" id="kpis"></section>
+
+    <section class="card">
+      <h2>What the data says</h2>
+      <ul class="takeaways" id="takeaways"></ul>
+    </section>
+
+    <section class="card">
+      <h2>Top vendors</h2>
+      <div class="grid-controls">
+        <span style="font-size:13px;color:var(--muted);font-weight:600">Rank by</span>
+        <button class="chip vchip active" data-crit="spend">August spend</button>
+        <button class="chip vchip" data-crit="extra">Above 2025 level</button>
+        <button class="chip vchip" data-crit="upItems">Price increases</button>
+        <button class="chip vchip" data-crit="items">Item count</button>
+        <span class="row-count" id="vendorCount"></span>
+      </div>
+      <div class="table-scroll" style="max-height:none;border:none">
+        <table id="vendorTable">
+          <thead><tr>
+            <th>#</th><th>Vendor</th><th class="num">Aug 2026 spend</th><th class="num">Items</th>
+            <th class="num">Price increases</th><th class="num">Above 2025 price level</th><th>Ranked value</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Price movement of comparable items</h2>
+      <div class="movebar" id="movebar"></div>
+      <div class="legend" id="moveLegend"></div>
+    </section>
+
+    <section class="card">
+      <h2>Biggest price increases - priority for price review</h2>
+      <div class="table-scroll" style="max-height:none;border:none">
+        <table id="topTable">
+          <thead><tr>
+            <th>Item</th><th>Product</th><th>Vendor</th>
+            <th class="num">2025 price</th><th class="num">Aug 2026 price</th>
+            <th class="num">Change</th><th class="num">Above 2025 level</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    </div><!-- /dataView -->
+
+    <section class="card" id="addCard">
+      <h2>Add records</h2>
+      <p style="font-size:13px;color:var(--muted);margin-bottom:14px">Enter one purchase record at a time. Added records are validated and stored on the server, and flow into the same output table, dashboard numbers and Excel download.</p>
+      <form id="addForm" class="addform">
+        <div class="af-row">
+          <div class="field"><label for="afVendor">Vendor</label><select id="afVendor"></select><input id="afVendorNew" type="text" placeholder="New vendor name" style="display:none;margin-top:8px"></div>
+          <div class="field"><label for="afAccount">Vendor account</label><input id="afAccount" type="text" placeholder="00000001"></div>
+          <div class="field"><label for="afItem">Item number</label><input id="afItem" type="text" required></div>
+        </div>
+        <div class="af-row">
+          <div class="field" style="flex:2"><label for="afProduct">Product name</label><input id="afProduct" type="text" required></div>
+          <div class="field"><label for="afUnit">Unit</label><input id="afUnit" type="text" placeholder="Pcs" required></div>
+        </div>
+        <div class="af-row">
+          <div class="field"><label for="afQty">August 2026 quantity</label><input id="afQty" type="number" step="any" min="0.0001" required></div>
+          <div class="field"><label for="afPurchase">August 2026 purchase (₹)</label><input id="afPurchase" type="number" step="any" min="0" required></div>
+          <div class="field"><label for="afPrice1">2025 unit price (₹, optional)</label><input id="afPrice1" type="number" step="any" min="0"></div>
+        </div>
+        <button class="btn primary" type="submit">Add record</button>
+        <span id="addedNote" style="font-size:12px;color:var(--muted);margin-left:10px"></span>
+      </form>
+      <div id="addedList" style="margin-top:12px"></div>
+    </section>
+
+    <div id="dataView2">
+    <section class="card">
+      <h2>Item detail</h2>
+      <div class="grid-controls">
+        <input type="search" id="searchBox" placeholder="Search item number, product or vendor...">
+        <button class="chip fchip active" data-filter="all">All</button>
+        <button class="chip fchip" data-filter="loss">Price increased</button>
+        <button class="chip fchip" data-filter="flat">No change</button>
+        <button class="chip fchip" data-filter="new">No 2025 baseline</button>
+        <span class="row-count" id="rowCount"></span>
+      </div>
+      <div class="table-scroll">
+        <table id="grid">
+          <thead><tr id="gridHead"></tr></thead>
+          <tbody id="gridBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <details>
+        <summary>How the numbers are calculated</summary>
+        <ul>
+          <li><b>Price in Aug 2026</b> = August purchase value &divide; August quantity. <b>Price in 2025</b> = 2025 purchase value &divide; 2025 quantity.</li>
+          <li><b>Difference</b> = 2025 price &minus; Aug 2026 price. A negative number means the unit price went <b>up</b>.</li>
+          <li><b>Profit/Loss</b> (the reference sheet's column name) = Difference &times; August quantity. It is a price-difference calculation, not realized profit or loss: negative means the August quantity cost more than it would have at the 2025 unit price.</li>
+          <li><b>Percentage</b> = Difference &divide; 2025 price.</li>
+          <li><b>Remarks</b>: <code>Loss</code> = unit price higher than 2025, <code>Profit</code> = lower, <code>No change</code> = same, <code>No 2025 comparison</code> = the item has no 2025 purchase record in this data.</li>
+          <li>Figures like "above 2025 price level" compare the August basket with 2025 rates for the same quantities. They show where prices moved and how large the movement is - they are not guaranteed savings.</li>
+          <li>The report covers items purchased in August 2026. Service lines with non-numeric codes (ZC...) are excluded, matching the reference output sheet.</li>
+        </ul>
+      </details>
+    </section>
+    </div><!-- /dataView2 -->
+  </div>
+
+  <footer id="sourceNote"></footer>
+</div>
+
+
+
+
+<script src="app.js"></script>
+</body>
+</html>

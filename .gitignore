@@ -1,0 +1,9 @@
+# Real workbook data - never commit
+frontend/data.js
+backend/data/items.json
+backend/data/records.json
+*.xlsx
+*.xls
+__pycache__/
+*.pyc
+.env
