@@ -538,6 +538,9 @@ def download():
         return jsonify({'error': 'nothing to export yet - select periods first'}), 400
     plabel = {p['id']: p['label'] for p in periods}
     tmp = os.path.join(BASE, 'data', 'export.xlsx')
+    # Account mode never writes local files, so on a fresh deploy the data
+    # dir does not exist yet; the xlsx writers cannot create it themselves.
+    os.makedirs(os.path.dirname(tmp), exist_ok=True)
     if not cmp_ids:
         # single-period view: purchase listing, no comparison
         label = plabel.get(years[0], years[0])

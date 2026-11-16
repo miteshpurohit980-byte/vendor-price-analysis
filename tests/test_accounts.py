@@ -342,6 +342,19 @@ def redesign_suite(db_url, label):
           abs(ws.cell(row=2, column=8).value - 110.0) < 0.01,
           [ws.cell(row=2, column=c).value for c in (8, 9)])
 
+    # export must work even when the local data dir does not exist yet
+    # (fresh deploy in account mode never creates it) - live-found bug af~12:20
+    import app as _appmod
+    old_base = _appmod.BASE
+    fresh = tempfile.mkdtemp()
+    _appmod.BASE = fresh
+    try:
+        r = admin.get('/api/download')
+        check('%s: export works without pre-existing data dir' % label,
+              r.status_code == 200 and r.data[:2] == b'PK', r.status_code)
+    finally:
+        _appmod.BASE = old_base
+
     # single-year view: listing only, and single-year export works
     payload = admin.put('/api/selection', json={'years': ['p2']},
                         headers=auth_headers(admin)).get_json()
