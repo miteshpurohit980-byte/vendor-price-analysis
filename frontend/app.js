@@ -446,7 +446,7 @@ function drawGroupedBars(elId, legendId, groups) {
     if (lines[1] && lines[1].length > 16) lines[1] = lines[1].slice(0, 15) + '…';
     s += '<text x="' + gx + '" y="' + (H - padB + 16) + '" text-anchor="middle" font-size="10" fill="#334155">' + esc(lines[0]) + '</text>';
     if (lines[1]) s += '<text x="' + gx + '" y="' + (H - padB + 28) + '" text-anchor="middle" font-size="10" fill="#334155">' + esc(lines[1]) + '</text>';
-    s += '<text x="' + gx + '" y="' + (H - padB + 44) + '" text-anchor="middle" font-size="9" fill="#94a3b8">' + esc(g.sub || '') + '</text>';
+    s += '<text x="' + gx + '" y="' + (H - padB + 44) + '" text-anchor="middle" font-size="9" fill="#94a3b8">' + esc(g.sub ? (g.sub.length > 16 ? g.sub.slice(0, 15) + '…' : g.sub) : '') + '</text>';
   });
   s += '</svg>';
   el.innerHTML = s;
