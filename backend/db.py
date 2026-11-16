@@ -104,7 +104,8 @@ def init_db(url=None):
     """Create the engine/session factory and all tables. Idempotent."""
     global _engine, _Session
     url = _engine_url(url or DATABASE_URL)
-    _engine = create_engine(url, pool_pre_ping=True)
+    pre_ping = os.environ.get('VPA_NO_PREPING') != '1'
+    _engine = create_engine(url, pool_pre_ping=pre_ping, connect_args={'connect_timeout': 10} if 'postgresql' in url else {})
     Base.metadata.create_all(_engine)
     _Session = sessionmaker(bind=_engine, expire_on_commit=False)
     return _engine
