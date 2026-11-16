@@ -309,8 +309,9 @@ def _bar_chart(groups, years_labels, width, height=210):
         d.add(String(0, height / 2, 'Nothing to chart yet.', fontName='Helvetica', fontSize=9, fillColor=colors.HexColor('#64748b')))
         return d
     padT, padB, padL, padR = 14, 46, 62, 6
-    lo = min([0] + [v for g in groups for v in g[2] if v is not None])
-    hi = max([0] + [v for g in groups for v in g[2] if v is not None])
+    # plotted value d = -impact: savings rise above the zero line, extra cost drops below it
+    lo = min([0] + [-v for g in groups for v in g[2] if v is not None])
+    hi = max([0] + [-v for g in groups for v in g[2] if v is not None])
     if hi <= 0:
         hi = 1
     span = (hi - lo) or 1
@@ -323,7 +324,7 @@ def _bar_chart(groups, years_labels, width, height=210):
     tvs = [t for t in sorted({hi, hi / 2, 0, lo / 2, lo}) if t == 0 or abs(t) >= 0.07 * span]
     for tv in tvs:
         d.add(Line(padL, Y(tv), width - padR, Y(tv), strokeColor=grid, strokeWidth=0.5))
-        d.add(String(padL - 4, Y(tv) - 3, inr_short(tv).replace('Rs ', ''), fontName='Helvetica', fontSize=6.5,
+        d.add(String(padL - 4, Y(tv) - 3, inr_short(abs(tv)).replace('Rs ', ''), fontName='Helvetica', fontSize=6.5,
                      textAnchor='end', fillColor=colors.HexColor('#64748b')))
     d.add(Line(padL, y0, width - padR, y0, strokeColor=colors.HexColor('#94a3b8'), strokeWidth=0.8))
     n = len(years_labels)
@@ -336,13 +337,14 @@ def _bar_chart(groups, years_labels, width, height=210):
             if v is None:
                 continue
             x = gx - n * bw / 2 + yi * bw
-            top, bot = (Y(v), y0) if v >= 0 else (y0, Y(v))
+            dv = -v
+            top, bot = (Y(dv), y0) if dv >= 0 else (y0, Y(dv))
             h = max(top - bot, 0.8)
             yc = colors.HexColor(YEAR_COLORS[yi % len(YEAR_COLORS)])
             d.add(Rect(x, bot, bw - 1.5, h, fillColor=bad if v > 0 else good if v < 0 else colors.HexColor('#94a3b8'),
                        strokeColor=yc, strokeWidth=0.8))
             cap = min(3, h)
-            d.add(Rect(x, (bot + h - cap) if v >= 0 else bot, bw - 1.5, cap, fillColor=yc, strokeColor=None))
+            d.add(Rect(x, (bot + h - cap) if dv >= 0 else bot, bw - 1.5, cap, fillColor=yc, strokeColor=None))
         maxc = max(10, min(22, int(slot / 4.4)))
         words, lines = str(name).split(), ['']
         for w in words:
@@ -511,7 +513,7 @@ def build_pdf(p, path):
         years = p['cmpYears']
         ylabels = [pl[x] for x in years]
         for title, kind in (('Item price impact vs anchor', 'items'), ('Vendor price impact vs anchor', 'vendors')):
-            leg = ('Red bar above the line = extra cost vs anchor prices; green below = savings. Border/cap colour = period: ' +
+            leg = ('Green bar above the line = savings vs anchor prices; red below = extra cost. Border/cap colour = period: ' +
                    ', '.join('%s (%s)' % (l, ['blue', 'purple', 'teal', 'amber', 'pink'][i % 5]) for i, l in enumerate(ylabels)) + '.')
             story.append(KeepTogether([Paragraph(title, H2),
                                        _bar_chart(chart_groups(p, kind), ylabels, avail),

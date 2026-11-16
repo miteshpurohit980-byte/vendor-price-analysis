@@ -180,7 +180,7 @@
     </div>
     <div class="actions">
       <span id="whoami" class="whoami" style="display:none"></span>
-      <label class="btn" for="fileInput" style="display:inline-block">Load new input file</label>
+      <label class="btn" id="uploadLabel" for="fileInput" style="display:inline-block">Load new input file</label>
       <input id="fileInput" type="file" accept=".xlsx,.xls" style="display:none">
       <button class="btn" id="downloadBtn">Download Excel</button>
       <button class="btn" id="pdfBtn">Download PDF</button>
@@ -191,6 +191,7 @@
   </div>
 
   <div class="wrap">
+   <div id="dashView">
     <section class="card banner" id="legacyBanner" style="display:none">
       <h2>Earlier server data found</h2>
       <p>This server still holds the workbook and manual records from before accounts existed. Import them into <b>your admin account</b>? This replaces whatever is currently loaded in your account and cannot be undone.</p>
@@ -200,38 +201,6 @@
       </div>
     </section>
 
-    <section class="card" id="historyCard" style="display:none">
-      <h2>History</h2>
-      <p class="cardsub">Your uploads, edits and exports sync to your account - the newest 40 actions and 4 file sessions are kept, on any device you sign in from.</p>
-      <h3 class="panelhead">File sessions</h3>
-      <div id="snapshotList"></div>
-      <h3 class="panelhead">Activity</h3>
-      <div id="historyList"></div>
-    </section>
-
-    <section class="card" id="accountCard" style="display:none">
-      <h2>Account</h2>
-      <p class="cardsub" id="accountSub"></p>
-      <h3 class="panelhead">Change password</h3>
-      <form id="pwForm" class="panelgrid" autocomplete="off">
-        <div class="field"><label for="pwCurrent">Current password</label><input id="pwCurrent" type="password" required></div>
-        <div class="field"><label for="pwNew">New password (6+ characters)</label><input id="pwNew" type="password" required minlength="6"></div>
-        <div class="field" style="align-self:end"><button class="btn primary" type="submit">Change password</button></div>
-      </form>
-      <p class="panelnote" id="pwNote"></p>
-      <div id="adminArea" style="display:none">
-        <h3 class="panelhead">Users (admin)</h3>
-        <table class="gridlike" id="usersTable"><thead><tr><th>Username</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody id="usersBody"></tbody></table>
-        <h3 class="panelhead">Add a user</h3>
-        <form id="newUserForm" class="panelgrid" autocomplete="off">
-          <div class="field"><label for="nuUsername">Username</label><input id="nuUsername" type="text" required></div>
-          <div class="field"><label for="nuPassword">Password (6+ characters)</label><input id="nuPassword" type="text" required minlength="6"></div>
-          <div class="field"><label for="nuRole">Role</label><select id="nuRole"><option value="member">member</option><option value="admin">admin</option></select></div>
-          <div class="field" style="align-self:end"><button class="btn primary" type="submit">Create user</button></div>
-        </form>
-        <p class="panelnote" id="nuNote"></p>
-      </div>
-    </section>
 
     <section class="card" id="emptyState">
       <h2>Start by loading the workbook</h2>
@@ -286,14 +255,14 @@
         <div class="cardhead"><h2>Item price impact vs anchor</h2><button class="dlbtn" data-png="itemChart" data-name="Item_price_impact" data-title="Item price impact vs anchor" data-legend="itemChartLegend" type="button">Download PNG</button></div>
         <div class="legend" id="itemChartLegend"></div>
         <div class="chart-wrap" id="itemChart"></div>
-        <p class="chart-note">Top items by rupee impact. Red bar above the line = extra cost vs anchor prices; green below = savings. One bar per selected comparison period.</p>
+        <p class="chart-note">Top items by rupee impact. Green bar above the line = savings vs anchor prices; red below = extra cost. One bar per selected comparison period.</p>
       </section>
 
       <section class="card">
         <div class="cardhead"><h2>Vendor price impact vs anchor</h2><button class="dlbtn" data-png="vendorChart" data-name="Vendor_price_impact" data-title="Vendor price impact vs anchor" data-legend="vendorChartLegend" type="button">Download PNG</button></div>
         <div class="legend" id="vendorChartLegend"></div>
         <div class="chart-wrap" id="vendorChart"></div>
-        <p class="chart-note">Top vendors by rupee impact. Red bar above the line = extra cost vs anchor prices; green below = savings. One bar per selected comparison period.</p>
+        <p class="chart-note">Top vendors by rupee impact. Green bar above the line = savings vs anchor prices; red below = extra cost. One bar per selected comparison period.</p>
       </section>
 
       <section class="card">
@@ -368,7 +337,7 @@
         <ul>
           <li><b>Periods from the file's date ranges</b>: every period is the exact date range recorded in the file, labeled by its year. When a period covers only part of a year, its exact dates appear in the results note. Two periods in the same calendar year are labeled with their months and compared separately - nothing is combined, merged or aggregated across periods, and no months are invented beyond the file's actual rows.</li>
           <li><b>Unit price in a period</b> = that period's purchase value &divide; that period's quantity. A price exists only where the item was actually bought in that period.</li>
-          <li><b>Impact</b> = (comparison price &minus; anchor price) &times; comparison quantity. Positive (red) = extra cost; negative (green) = savings at the comparison period's quantities.</li>
+          <li><b>Impact</b> = (comparison price &minus; anchor price) &times; comparison quantity. Positive (red) = extra cost; negative (green) = savings at the comparison period's quantities. In the impact charts, savings (green) rise above the zero line and extra cost (red) drops below it.</li>
           <li><b>Per-item percentage</b> = (comparison price &minus; anchor price) &divide; anchor price - the price change, independent of quantity.</li>
           <li><b>Aggregate percentages</b> (dashboard, top-20 tables) = total impact &divide; total anchor cost of the same quantities, over items with a usable anchor price. The note under each percentage says how much of the period's spend that covers.</li>
           <li>Items with <b>no anchor-period price</b> cannot be compared: they are flagged and excluded from impact and percentages. An item whose <b>unit changed</b> between periods is excluded the same way.</li>
@@ -377,6 +346,40 @@
           <li>Older manual records join only when the periods they were recorded against are present in the loaded file; otherwise they stay listed but out of the math.</li>
         </ul>
       </details>
+    </section>
+   </div><!-- /dashView -->
+
+    <section class="card" id="historyView" style="display:none">
+      <div class="cardhead"><h2>History</h2><button class="btn" id="historyBackBtn" type="button">&larr; Back to dashboard</button></div>
+      <p class="cardsub">Your uploads, edits and exports sync to your account - the newest 40 actions and 4 file sessions are kept, on any device you sign in from.</p>
+      <h3 class="panelhead">File sessions</h3>
+      <div id="snapshotList"></div>
+      <h3 class="panelhead">Activity</h3>
+      <div id="historyList"></div>
+    </section>
+
+    <section class="card" id="accountView" style="display:none">
+      <div class="cardhead"><h2>Account</h2><button class="btn" id="accountBackBtn" type="button">&larr; Back to dashboard</button></div>
+      <p class="cardsub" id="accountSub"></p>
+      <h3 class="panelhead">Change password</h3>
+      <form id="pwForm" class="panelgrid" autocomplete="off">
+        <div class="field"><label for="pwCurrent">Current password</label><input id="pwCurrent" type="password" required></div>
+        <div class="field"><label for="pwNew">New password (6+ characters)</label><input id="pwNew" type="password" required minlength="6"></div>
+        <div class="field" style="align-self:end"><button class="btn primary" type="submit">Change password</button></div>
+      </form>
+      <p class="panelnote" id="pwNote"></p>
+      <div id="adminArea" style="display:none">
+        <h3 class="panelhead">Users (admin)</h3>
+        <table class="gridlike" id="usersTable"><thead><tr><th>Username</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody id="usersBody"></tbody></table>
+        <h3 class="panelhead">Add a user</h3>
+        <form id="newUserForm" class="panelgrid" autocomplete="off">
+          <div class="field"><label for="nuUsername">Username</label><input id="nuUsername" type="text" required></div>
+          <div class="field"><label for="nuPassword">Password (6+ characters)</label><input id="nuPassword" type="text" required minlength="6"></div>
+          <div class="field"><label for="nuRole">Role</label><select id="nuRole"><option value="member">member</option><option value="admin">admin</option></select></div>
+          <div class="field" style="align-self:end"><button class="btn primary" type="submit">Create user</button></div>
+        </form>
+        <p class="panelnote" id="nuNote"></p>
+      </div>
     </section>
   </div>
 

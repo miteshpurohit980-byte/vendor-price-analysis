@@ -5,7 +5,7 @@
 var state = {
   payload: null, mode: 'legacy', username: '', role: '', csrf: '',
   count: 2, years: [], anchor: null,       // local selection being built
-  search: '', filter: 'all'
+  search: '', filter: 'all', page: 'dash'
 };
 
 /* Every mutation goes through api(): the server requires the custom-header
@@ -150,7 +150,7 @@ function downloadChartPng(btn) {
     });
     c.drawImage(img, pad, top, W, H);
     c.fillStyle = '#64748b'; c.font = '11px Arial, Helvetica, sans-serif';
-    c.fillText('Red bar above the line = extra cost vs anchor prices; green below = savings. Values in INR.', pad, top + H + 20);
+    c.fillText('Green bar above the line = savings vs anchor prices; red below = extra cost. Values in INR.', pad, top + H + 20);
     if (partials) c.fillText(partials, pad, top + H + 36);
     cv.toBlob(function (blob) {
       var a = document.createElement('a');
@@ -398,23 +398,24 @@ function drawGroupedBars(elId, legendId, groups) {
   if (!groups.length) { el.innerHTML = '<p class="chart-note">Nothing to chart yet.</p>'; legend.innerHTML = ''; return; }
   var years = (state.payload.cmpYears || []);
   legend.innerHTML =
-    '<span><span class="sw" style="background:var(--bad)"></span>extra cost vs anchor</span>' +
-    '<span><span class="sw" style="background:var(--good)"></span>savings vs anchor</span>' +
+    '<span><span class="sw" style="background:var(--good)"></span>savings vs anchor (above the line)</span>' +
+    '<span><span class="sw" style="background:var(--bad)"></span>extra cost vs anchor (below the line)</span>' +
     years.map(function (pid, i) {
       return '<span><span class="sw" style="background:' + YEAR_COLORS[i % YEAR_COLORS.length] + '"></span><b>' + esc(plabel(pid)) + '</b></span>';
     }).join('');
 
   var availW = (el.parentElement && el.parentElement.clientWidth ? el.parentElement.clientWidth : 560) - 4;
   var W = Math.max(availW, groups.length * (years.length * 24 + 60)), H = 312, padT = 26, padB = 60, padL = 74, padR = 10;
+  /* plotted value d = -impact: savings rise above the zero line, extra cost drops below it */
   var lo = 0, hi = 0;
-  groups.forEach(function (g) { g.vals.forEach(function (v) { if (v != null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }); });
+  groups.forEach(function (g) { g.vals.forEach(function (v) { if (v != null) { var d = -v; lo = Math.min(lo, d); hi = Math.max(hi, d); } }); });
   if (hi <= 0) hi = 1; if (lo >= 0) lo = 0;
   var span = hi - lo || 1;
   var y0 = padT + (hi / span) * (H - padT - padB);   // zero line
   function Y(v) { return y0 - (v / span) * (H - padT - padB); }
   function yTick(v) {
     return '<line x1="' + padL + '" y1="' + Y(v) + '" x2="' + (W - padR) + '" y2="' + Y(v) + '" stroke="#e2e8f0"/>' +
-      '<text x="' + (padL - 6) + '" y="' + (Y(v) + 4) + '" text-anchor="end" font-size="10" fill="#64748b">' + inrShort(v) + '</text>';
+      '<text x="' + (padL - 6) + '" y="' + (Y(v) + 4) + '" text-anchor="end" font-size="10" fill="#64748b">' + inrShort(Math.abs(v)) + '</text>';
   }
   var ticks = [hi, hi / 2, 0, lo / 2, lo].filter(function (v, i, a) { return a.indexOf(v) === i; });
   var slot = (W - padL - padR) / groups.length;
@@ -427,15 +428,16 @@ function drawGroupedBars(elId, legendId, groups) {
     var total = years.length * bw;
     g.vals.forEach(function (v, yi) {
       if (v == null) return;
+      var d = -v;
       var x = gx - total / 2 + yi * bw;
-      var y = Y(Math.max(v, 0)), hgt = Math.abs(Y(v) - y0);
+      var y = Y(Math.max(d, 0)), hgt = Math.abs(Y(d) - y0);
       var color = v > 0 ? 'var(--bad)' : (v < 0 ? 'var(--good)' : '#94a3b8');
       var yc = YEAR_COLORS[yi % YEAR_COLORS.length];
       s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + (bw - 2) + '" height="' + Math.max(hgt, 1).toFixed(1) +
         '" fill="' + color + '" stroke="' + yc + '" stroke-width="1.5">' +
-        '<title>' + esc(g.tip || g.name) + ' · ' + esc(plabel(years[yi])) + ': ' + (v > 0 ? '+' : '') + inrShort(v) + '</title></rect>';
+        '<title>' + esc(g.tip || g.name) + ' · ' + esc(plabel(years[yi])) + ': ' + (v > 0 ? 'extra cost ' + inrShort(v) : (v < 0 ? 'savings ' + inrShort(-v) : 'no change')) + '</title></rect>';
       var capH = Math.min(4, Math.max(hgt, 1));
-      var capY = v >= 0 ? y : y + hgt - capH;
+      var capY = d >= 0 ? y : y + hgt - capH;
       s += '<rect x="' + x.toFixed(1) + '" y="' + capY.toFixed(1) + '" width="' + (bw - 2) + '" height="' + capH.toFixed(1) + '" fill="' + yc + '"/>';
     });
     var words = String(g.name).split(/\s+/), lines = [''], li = 0;
@@ -659,13 +661,25 @@ function fmtTs(ms) {
   if (!ms) return '';
   return new Date(ms).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
-function toggleCard(id) {
-  var el = document.getElementById(id);
-  var show = el.style.display === 'none';
-  el.style.display = show ? '' : 'none';
-  if (show) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  if (show && id === 'historyCard') loadHistory();
-  if (show && id === 'accountCard') loadUsers();
+/* History and Account are their own full pages; the dashboard keeps the
+   file/Excel/PDF actions. Client-side state (loaded workbook, selection)
+   is untouched by page switches, so coming back shows the same results. */
+function showPage(view) {
+  state.page = view;
+  document.getElementById('dashView').style.display = view === 'dash' ? '' : 'none';
+  document.getElementById('historyView').style.display = view === 'history' ? '' : 'none';
+  document.getElementById('accountView').style.display = view === 'account' ? '' : 'none';
+  var onDash = view === 'dash';
+  document.getElementById('uploadLabel').style.display = onDash ? 'inline-block' : 'none';
+  document.getElementById('downloadBtn').style.display = onDash ? '' : 'none';
+  document.getElementById('pdfBtn').style.display = onDash ? '' : 'none';
+  if (state.mode === 'accounts') {
+    document.getElementById('historyBtn').style.display = view === 'history' ? 'none' : '';
+    document.getElementById('accountBtn').style.display = view === 'account' ? 'none' : '';
+  }
+  if (view === 'history') loadHistory();
+  if (view === 'account') loadUsers();
+  window.scrollTo(0, 0);
 }
 function loadHistory() {
   api('api/history').then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
@@ -682,7 +696,7 @@ function loadHistory() {
           .then(function (r) { return r.json().then(function (jj) { return { ok: r.ok, j: jj }; }); })
           .then(function (res) {
             if (!res.ok) { alert(res.j.error || 'Could not restore that session.'); return; }
-            loadAnalysis(res.j); loadHistory();
+            loadAnalysis(res.j); showPage('dash');
           });
       });
     });
@@ -754,8 +768,10 @@ document.getElementById('newUserForm').addEventListener('submit', function (e) {
       loadUsers();
     });
 });
-document.getElementById('accountBtn').addEventListener('click', function () { toggleCard('accountCard'); });
-document.getElementById('historyBtn').addEventListener('click', function () { toggleCard('historyCard'); });
+document.getElementById('accountBtn').addEventListener('click', function () { showPage('account'); });
+document.getElementById('historyBtn').addEventListener('click', function () { showPage('history'); });
+document.getElementById('historyBackBtn').addEventListener('click', function () { showPage('dash'); });
+document.getElementById('accountBackBtn').addEventListener('click', function () { showPage('dash'); });
 document.getElementById('legacyImportBtn').addEventListener('click', function () {
   if (!confirm('Import the earlier server data into your admin account? This replaces the workbook and manual records currently in your account.')) return;
   api('api/legacy/import', { method: 'POST' })
