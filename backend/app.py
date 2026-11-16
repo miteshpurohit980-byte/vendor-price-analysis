@@ -284,16 +284,31 @@ def _comparison(user):
     manual, unmapped = _manual_as_items(load_records(user), periods)
     items = items + manual
     if not years:
-        return ds, periods, years, anchor, [], {}, [], unmapped
+        return ds, periods, years, anchor, [], {}, [], unmapped, {}, {}
     if len(years) == 1:
         # single-period view: purchase listing only, no comparison at all
         listing = single_view_rows(items, periods, years[0])
-        return ds, periods, years, None, listing, {}, [], unmapped
+        return ds, periods, years, None, listing, {}, [], unmapped, {}, {}
     rows, meta = compute_multi(items, periods, years, anchor)
     cmp_ids = [pid for pid in years if pid != anchor]
     cmp_ids.sort(key=lambda pid: period_end_key(next(p for p in periods if p['id'] == pid)))
     per_year = {pid: aggregate(rows, pid) for pid in cmp_ids}
-    return ds, periods, years, anchor, rows, per_year, cmp_ids, unmapped
+    # purchase totals for EVERY selected period, anchor included
+    idx = {p['id']: i for i, p in enumerate(periods)}
+    spend_by_year = {}
+    vendor_spend = {}
+    for pid in years:
+        i = idx[pid]
+        total = 0.0
+        vs = {}
+        for it in items:
+            d = it['pdata'][i] if i < len(it.get('pdata') or []) else None
+            if d and not d.get('_carrier') and (d.get('qty') or 0) > 0:
+                total += d['purchase']
+                vs[it['vendor']] = vs.get(it['vendor'], 0.0) + d['purchase']
+        spend_by_year[pid] = total
+        vendor_spend[pid] = vs
+    return ds, periods, years, anchor, rows, per_year, cmp_ids, unmapped, spend_by_year, vendor_spend
 
 
 def current_rows(user):
@@ -308,7 +323,7 @@ def current_rows(user):
 
 
 def analysis_payload(user):
-    ds, periods, years, anchor, rows, per_year, cmp_ids, unmapped = _comparison(user)
+    ds, periods, years, anchor, rows, per_year, cmp_ids, unmapped, spend_by_year, vendor_spend = _comparison(user)
     latest = cmp_ids[-1] if cmp_ids else None  # latest comparison year; anchor can be latest selected, never self-compared
     vendors = {pid: vendor_aggregate(rows, pid) for pid in cmp_ids}
     return {
@@ -324,6 +339,8 @@ def analysis_payload(user):
         'rows': rows,
         'records': load_records(user),
         'unmappedRecords': unmapped,
+        'spendByYear': spend_by_year,
+        'vendorSpend': vendor_spend,
         'mode': 'accounts' if ACCOUNT_MODE else 'legacy',
         'username': user['username'],
         'role': user['role'],
@@ -515,7 +532,7 @@ def download():
     if denied:
         return denied
     user = current_user()
-    ds, periods, years, anchor, rows, per_year, cmp_ids, _unmapped = _comparison(user)
+    ds, periods, years, anchor, rows, per_year, cmp_ids, _unmapped, _sby, _vs = _comparison(user)
     if not years:
         return jsonify({'error': 'nothing to export yet - select periods first'}), 400
     plabel = {p['id']: p['label'] for p in periods}

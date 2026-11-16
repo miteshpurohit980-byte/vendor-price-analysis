@@ -63,9 +63,10 @@ document.getElementById('logoutBtn').addEventListener('click', function () {
 function loadAnalysis(payload) {
   state.payload = payload;
   var sel = payload.selection || { years: [], anchor: null };
-  state.count = Math.max(sel.years.length, Math.min(2, (payload.periods || []).length)) || 1;
+  state.count = sel.years.length || Math.min(2, (payload.periods || []).length) || 1;
   state.years = sel.years.slice();
   state.anchor = sel.anchor;
+  state.applied = { years: sel.years.slice(), anchor: sel.anchor };
   state.search = ''; state.filter = 'all';
   var sb = document.getElementById('searchBox'); if (sb) sb.value = '';
   renderAll();
@@ -171,6 +172,20 @@ function renderSelection() {
   var note = '';
   if (state.years.length < state.count) note = 'Pick ' + (state.count - state.years.length) + ' more period' + (state.count - state.years.length > 1 ? 's' : '') + '.';
   else if (state.count >= 2 && !state.anchor) note = 'Now pick the anchor period.';
+  var an = document.getElementById('appliedNote');
+  if (an) {
+    var ap = state.applied || { years: [], anchor: null };
+    var same = ap.years.length === state.count && ap.years.every(function (pid, i) { return pid === state.years[i]; }) &&
+      (state.count === 1 || ap.anchor === state.anchor);
+    var msg;
+    if (ap.years.length) {
+      msg = 'Showing results for: ' + ap.years.map(plabel).join(', ') + (ap.years.length > 1 ? ' (anchor: ' + plabel(ap.anchor) + ')' : '') + '.';
+      if (!same) msg += ' The picks above are a draft - click the button below to apply them.';
+    } else {
+      msg = 'Nothing applied yet - your picks above are a draft until you click the button.';
+    }
+    an.textContent = msg;
+  }
   document.getElementById('selNote').textContent = note;
   document.getElementById('selNote').style.marginLeft = '10px';
   document.getElementById('selNote').style.fontSize = '12px';
@@ -251,6 +266,18 @@ function renderCompare() {
     if (ly.impact > 0) up++; else if (ly.impact < 0) down++; else flat++;
   });
 
+  var sby = p.spendByYear || {};
+  var selYears = (p.selection.years || []).slice().sort(function (a, b) {
+    return (a === p.selection.anchor ? -1 : 0) - (b === p.selection.anchor ? -1 : 0);
+  });
+  document.getElementById('purchStrip').innerHTML = selYears.map(function (pid) {
+    var isA = pid === p.selection.anchor;
+    var per = (p.periods || []).filter(function (q) { return q.id === pid; })[0];
+    return '<div class="kpi"' + (isA ? ' style="border:2px solid var(--accent)"' : '') + '><div class="label">' +
+      esc(plabel(pid)) + (isA ? ' (anchor)' : '') + ' purchases</div><div class="value">' + inrShort(sby[pid] || 0) +
+      '</div><div class="note">' + esc(per && per.range ? per.range : '') + '</div></div>';
+  }).join('');
+
   var cov = h.coverage != null ? Math.round(h.coverage * 100) : null;
   document.getElementById('kpis').innerHTML = [
     { label: llab + ' spend', value: inrShort(spend[latest] || 0),
@@ -304,10 +331,11 @@ function drawGroupedBars(elId, legendId, groups) {
     '<span><span class="sw" style="background:var(--bad)"></span>extra cost vs anchor</span>' +
     '<span><span class="sw" style="background:var(--good)"></span>savings vs anchor</span>' +
     years.map(function (pid, i) {
-      return '<span><b style="border-bottom:3px solid ' + YEAR_COLORS[i % YEAR_COLORS.length] + '">' + esc(plabel(pid)) + '</b></span>';
+      return '<span><span class="sw" style="background:' + YEAR_COLORS[i % YEAR_COLORS.length] + '"></span><b>' + esc(plabel(pid)) + '</b></span>';
     }).join('');
 
-  var W = Math.max(560, groups.length * (years.length * 18 + 46)), H = 300, padT = 26, padB = 46, padL = 74, padR = 10;
+  var availW = (el.parentElement && el.parentElement.clientWidth ? el.parentElement.clientWidth : 560) - 4;
+  var W = Math.max(availW, groups.length * (years.length * 24 + 60)), H = 300, padT = 26, padB = 46, padL = 74, padR = 10;
   var lo = 0, hi = 0;
   groups.forEach(function (g) { g.vals.forEach(function (v) { if (v != null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }); });
   if (hi <= 0) hi = 1; if (lo >= 0) lo = 0;
@@ -320,7 +348,7 @@ function drawGroupedBars(elId, legendId, groups) {
   }
   var ticks = [hi, hi / 2, 0, lo / 2, lo].filter(function (v, i, a) { return a.indexOf(v) === i; });
   var slot = (W - padL - padR) / groups.length;
-  var bw = Math.min(16, (slot - 14) / Math.max(years.length, 1));
+  var bw = Math.min(22, (slot - 14) / Math.max(years.length, 1));
   var s = '<svg width="' + W + '" height="' + H + '" role="img">';
   s += ticks.map(yTick).join('');
   s += '<line x1="' + padL + '" y1="' + y0 + '" x2="' + (W - padR) + '" y2="' + y0 + '" stroke="#94a3b8"/>';
@@ -332,9 +360,13 @@ function drawGroupedBars(elId, legendId, groups) {
       var x = gx - total / 2 + yi * bw;
       var y = Y(Math.max(v, 0)), hgt = Math.abs(Y(v) - y0);
       var color = v > 0 ? 'var(--bad)' : (v < 0 ? 'var(--good)' : '#94a3b8');
+      var yc = YEAR_COLORS[yi % YEAR_COLORS.length];
       s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + (bw - 2) + '" height="' + Math.max(hgt, 1).toFixed(1) +
-        '" fill="' + color + '" stroke="' + YEAR_COLORS[yi % YEAR_COLORS.length] + '" stroke-width="1.5">' +
+        '" fill="' + color + '" stroke="' + yc + '" stroke-width="1.5">' +
         '<title>' + esc(g.name) + ' · ' + esc(plabel(years[yi])) + ': ' + (v > 0 ? '+' : '') + inrShort(v) + '</title></rect>';
+      var capH = Math.min(4, Math.max(hgt, 1));
+      var capY = v >= 0 ? y : y + hgt - capH;
+      s += '<rect x="' + x.toFixed(1) + '" y="' + capY.toFixed(1) + '" width="' + (bw - 2) + '" height="' + capH.toFixed(1) + '" fill="' + yc + '"/>';
     });
     s += '<text x="' + gx + '" y="' + (H - padB + 16) + '" text-anchor="middle" font-size="10" fill="#334155">' +
       esc(g.name.length > 14 ? g.name.slice(0, 13) + '…' : g.name) + '</text>';
@@ -411,7 +443,11 @@ function renderTopTables(rows) {
     var bv = vnames[b][latest] && vnames[b][latest].impact != null ? Math.abs(vnames[b][latest].impact) : -1;
     return bv - av;
   }).slice(0, 20);
-  tv.querySelector('thead').innerHTML = '<tr><th>Vendor</th><th class="num">' + esc(plabel(latest)) + ' spend (₹)</th>' + yearCols() + '</tr>';
+  var vsp = p.vendorSpend || {};
+  var spendCols = (p.selection.years || []).map(function (pid) {
+    return '<th class="num">' + esc(plabel(pid)) + (pid === p.selection.anchor ? ' (anchor)' : '') + ' purchases (₹)</th>';
+  }).join('');
+  tv.querySelector('thead').innerHTML = '<tr><th>Vendor</th>' + spendCols + yearCols() + '</tr>';
   tv.querySelector('tbody').innerHTML = vlist.map(function (name) {
     var cells = years.map(function (pid) {
       var v = vnames[name][pid];
@@ -422,7 +458,11 @@ function renderTopTables(rows) {
       return '<td class="num ' + (v.impact > 0 ? 'neg' : (v.impact < 0 ? 'pos' : '')) + '">' + imp + '</td>' +
         '<td class="num ' + (v.pct > 0 ? 'neg' : (v.pct < 0 ? 'pos' : '')) + '">' + pct + note + '</td>';
     }).join('');
-    return '<tr><td>' + esc(name) + '</td><td class="num">' + inr(vnames[name][latest] ? vnames[name][latest].spend : null, 0) + '</td>' + cells + '</tr>';
+    var spendCells = (p.selection.years || []).map(function (pid) {
+      var s = vsp[pid] && vsp[pid][name];
+      return '<td class="num">' + (s != null ? inr(s, 0) : '—') + '</td>';
+    }).join('');
+    return '<tr><td>' + esc(name) + '</td>' + spendCells + cells + '</tr>';
   }).join('');
 }
 

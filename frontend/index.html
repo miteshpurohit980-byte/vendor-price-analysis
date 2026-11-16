@@ -33,7 +33,8 @@
   .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
   .btn.primary:hover { background: #1e40af; }
   .btn.block { width: 100%; }
-  .btn:disabled { opacity: .45; cursor: default; }
+  .btn:disabled { cursor: default; }
+  .btn.primary:disabled { background: #cbd5e1; border-color: #cbd5e1; color: #475569; }
   .hint { margin-top: 18px; font-size: 12px; color: var(--muted); text-align: center; }
 
   /* ---------- app shell ---------- */
@@ -229,6 +230,10 @@
       <h2>Start by loading the workbook</h2>
       <p>Nothing is loaded yet. Upload the vendor/item workbook: the periods in the file are detected automatically,
          and you then choose which of them to compare.</p>
+      <p>How a comparison works: you pick the <b>periods</b> (date ranges from the file) you want to look at, then pick
+         one <b>anchor period</b> as the baseline. Every other selected period is compared against the anchor's prices,
+         showing extra cost or savings in rupees and percentages. Each period keeps its own date range - two ranges in
+         the same calendar year are compared separately, never merged.</p>
       <div style="display:flex;gap:10px;flex-wrap:wrap">
         <label class="btn primary" for="fileInput" style="display:inline-block">Upload input workbook (.xlsx)</label>
       </div>
@@ -236,8 +241,9 @@
 
     <section class="card" id="selCard" style="display:none">
       <h2>Choose what to compare</h2>
-      <p class="cardsub">Pick your anchor year: every other selected year is compared against the anchor's prices
-        to show extra cost or savings, in rupees and percentages.</p>
+      <p class="cardsub">Each period is a date range from the file (shown on every button). Pick the periods to include,
+        then the <b>anchor period</b> - the baseline every other period is compared against. Two ranges in the same
+        calendar year stay separate; they are never merged into one year.</p>
       <div class="sel-row">
         <div class="sel-group" style="max-width:220px">
           <div class="sel-label">How many periods?</div>
@@ -254,11 +260,13 @@
           <div class="ychips" id="anchorChips"></div>
         </div>
       </div>
+      <div id="appliedNote" class="chart-note" style="margin:0 0 10px"></div>
       <button class="btn primary" id="compareBtn" disabled>Give Comparison</button>
       <span id="selNote"></span>
     </section>
 
     <div id="compareView" style="display:none">
+      <section class="kpis" id="purchStrip" style="margin-bottom:14px"></section>
       <section class="kpis" id="kpis"></section>
 
       <section class="card">
@@ -350,6 +358,7 @@
       <details>
         <summary>How the numbers are calculated</summary>
         <ul>
+          <li><b>Periods, not calendar years</b>: every period is the exact date range recorded in the file and is labeled with it everywhere. Two periods in the same calendar year are compared separately - nothing is combined or aggregated across periods.</li>
           <li><b>Unit price in a period</b> = that period's purchase value &divide; that period's quantity. A price exists only where the item was actually bought in that period.</li>
           <li><b>Impact</b> = (comparison price &minus; anchor price) &times; comparison quantity. Positive (red) = extra cost; negative (green) = savings at the comparison period's quantities.</li>
           <li><b>Per-item percentage</b> = (comparison price &minus; anchor price) &divide; anchor price - the price change, independent of quantity.</li>
