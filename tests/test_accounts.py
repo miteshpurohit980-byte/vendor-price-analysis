@@ -278,11 +278,112 @@ def account_suite_b2(db_url, label):
           any(s['label'] == 'test.xlsx' for s in admin.get('/api/history').get_json()['snapshots']))
 
 
+def _make_3period_wb():
+    """3 periods: 2024, 2025, Aug 2026; WIDGET prices 100 -> 110 -> 120."""
+    import io
+    from openpyxl import Workbook
+    wb = Workbook(); ws = wb.active; ws.title = 'Input'
+    for _ in range(5):
+        ws.append([None] * 11)
+    hdr = [None] * 11
+    hdr[2] = 'Period 1: 01-01-2024 to 31-12-2024'
+    hdr[5] = 'Period 2: 01-01-2025 to 31-12-2025'
+    hdr[8] = 'Period 3 : 01-08-2026 to 31-08-2026'
+    ws.append(hdr)
+    ws.append(['Vendor account : 00000001', 'Name : TEST TRADERS'] + [None] * 9)
+    ws.append(['Item number', 'Product name', 'Quantity', 'Unit', 'Purchase',
+               'Quantity', 'Unit', 'Purchase', 'Quantity', 'Unit', 'Purchase'])
+    ws.append(['78000001', 'WIDGET', 10, 'Pcs', 1000, 10, 'Pcs', 1100, 10, 'Pcs', 1200])
+    ws.append(['Total'] + [None] * 10)
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
+    return buf
+
+
+def redesign_suite(db_url, label):
+    print('--- redesign semantics (%s) ---' % label)
+    appmod, admin = make_client(db_url)
+    login(admin, 'admin', 'admin123')
+    r = admin.post('/api/upload', data={'file': (_make_3period_wb(), 'three.xlsx')},
+                   content_type='multipart/form-data', headers=auth_headers(admin))
+    check('%s: 3-period upload works' % label, r.status_code == 200, r.get_json())
+    payload = admin.get('/api/analysis').get_json()
+    check('%s: 3 periods detected with labels+ranges' % label,
+          [p['label'] for p in payload['periods']] == ['2024', '2025', 'Aug 2026'] and
+          all(p['range'] for p in payload['periods']), payload.get('periods'))
+
+    # anchor on the LATEST selected year: comparisons are the earlier years,
+    # latest headline is the latest comparison year, never a self-comparison
+    payload = admin.put('/api/selection', json={'years': ['p1', 'p2', 'p3'], 'anchor': 'p3'},
+                        headers=auth_headers(admin)).get_json()
+    check('%s: anchor=latest selected -> cmp years are earlier ones' % label,
+          payload['view'] == 'compare' and payload['cmpYears'] == ['p1', 'p2'] and
+          payload['latest'] == 'p2' and 'p3' not in payload['perYear'],
+          {'cmp': payload.get('cmpYears'), 'latest': payload.get('latest')})
+    row = payload['rows'][0]
+    check('%s: anchor=latest -> anchor price is p3 price' % label,
+          abs(row['anchor_price'] - 120.0) < 0.01 and
+          abs(row['years']['p1']['impact'] - (-200.0)) < 0.01 and
+          abs(row['years']['p2']['impact'] - (-100.0)) < 0.01 and
+          'p3' not in row['years'], row)
+
+    # export preserves ALL selected comparisons, one labeled sheet each
+    r = admin.get('/api/download')
+    check('%s: multi-year export downloads' % label, r.status_code == 200, r.status_code)
+    import io as _io
+    from openpyxl import load_workbook
+    wb = load_workbook(_io.BytesIO(r.data))
+    check('%s: export has one sheet per comparison, anchor labeled' % label,
+          wb.sheetnames == ['2024 vs Aug 2026', '2025 vs Aug 2026'], wb.sheetnames)
+    ws = wb['2025 vs Aug 2026']
+    check('%s: export sheet holds anchor+comparison prices' % label,
+          abs(ws.cell(row=2, column=9).value - 120.0) < 0.01 and
+          abs(ws.cell(row=2, column=8).value - 110.0) < 0.01,
+          [ws.cell(row=2, column=c).value for c in (8, 9)])
+
+    # single-year view: listing only, and single-year export works
+    payload = admin.put('/api/selection', json={'years': ['p2']},
+                        headers=auth_headers(admin)).get_json()
+    check('%s: single-year view is a purchase listing' % label,
+          payload['view'] == 'single' and payload['latest'] is None and
+          len(payload['rows']) == 1 and
+          abs(payload['rows'][0]['price'] - 110.0) < 0.01, payload.get('rows'))
+    r = admin.get('/api/download')
+    wb = load_workbook(_io.BytesIO(r.data))
+    check('%s: single-year export works' % label,
+          r.status_code == 200 and wb.sheetnames == ['2025'] and
+          abs(wb['2025'].cell(row=2, column=7).value - 1100.0) < 0.01, wb.sheetnames)
+
+    # historic manual record maps ONLY onto its own baseline/comparison
+    # periods (2025/Aug 2026 by label); other periods stay missing
+    admin.post('/api/records', json={'vendor': 'V', 'item': '78000099', 'product': 'MAN',
+                                     'unit': 'Pcs', 'qty': 2, 'purchase': 500, 'price1': 200},
+               headers=auth_headers(admin))
+    payload = admin.put('/api/selection', json={'years': ['p1', 'p2', 'p3'], 'anchor': 'p2'},
+                        headers=auth_headers(admin)).get_json()
+    man = [r for r in payload['rows'] if r['item'] == '78000099']
+    check('%s: manual record appears with its own baseline price' % label,
+          len(man) == 1 and abs(man[0]['anchor_price'] - 200.0) < 0.01 and
+          abs(man[0]['years']['p3']['impact'] - 100.0) < 0.01, man)
+    payload = admin.put('/api/selection', json={'years': ['p1', 'p2'], 'anchor': 'p1'},
+                        headers=auth_headers(admin)).get_json()
+    man = [r for r in payload['rows'] if r['item'] == '78000099']
+    check('%s: manual record not invented into 2024' % label,
+          len(man) == 1 and man[0]['anchor_price'] is None and
+          man[0]['years']['p2']['flag'] == 'no_anchor', man)
+
+    # workbook item unchanged by manual mapping
+    wid = [r for r in payload['rows'] if r['item'] == '78000001']
+    check('%s: workbook item still anchors on selected year' % label,
+          len(wid) == 1 and abs(wid[0]['anchor_price'] - 100.0) < 0.01 and
+          abs(wid[0]['years']['p2']['impact'] - 100.0) < 0.01, wid)
+
+
 def main():
     legacy_suite()
     tmp = tempfile.mkdtemp()
     account_suite_a('sqlite:///%s/test.db' % tmp, 'sqlite')
     account_suite_b('sqlite:///%s/test.db' % tmp, 'sqlite')
+    redesign_suite('sqlite:///%s/test.db' % tmp, 'sqlite')
     print()
     print('PASSED: %d  FAILED: %d' % (len(PASSED), len(FAILED)))
     if FAILED:

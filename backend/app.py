@@ -31,9 +31,10 @@ from urllib.parse import urlparse
 from flask import Flask, jsonify, request, send_file, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from transform import (aggregate, build_xlsx, compute_multi, compute_rows,
-                       compute_stats, flat_to_pdata, multi_to_flat_rows,
-                       parse_input_aoa, parse_workbook, period_end_key,
+from transform import (aggregate, build_multi_xlsx, build_single_xlsx,
+                       build_xlsx, compute_multi, compute_rows, compute_stats,
+                       flat_to_pdata, multi_to_flat_rows, parse_input_aoa,
+                       parse_workbook, period_end_key, single_view_rows,
                        validate_record, vendor_aggregate, vendor_summary)
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -183,22 +184,29 @@ def log_history(user, action, detail=''):
         store.add_history(user['id'], action, detail)
 
 
-def _manual_as_items(recs, n_periods):
-    """Historic manual records (2-period: qty/purchase + baseline price1) map to
-    pdata items: their purchase sits in the LAST period, their price1 is the
-    price in every other period - so any anchor choice reproduces their
-    original comparison. Read-only legacy; no new records can be added."""
+def _manual_as_items(recs, periods):
+    """Historic manual records were entered under the legacy 2-period scheme:
+    price1 = the record's baseline-period ('2025') unit price, qty/purchase =
+    its comparison-period ('Aug 2026') purchase. Map them ONLY onto those two
+    periods (matched by label, positional fallback) - every other period stays
+    missing rather than inventing prices for years the record says nothing
+    about. Read-only legacy; no new records can be added."""
+    n = len(periods)
+    if n == 0:
+        return []
+    labels = [p['label'] for p in periods]
+    bi = labels.index(PERIOD1) if PERIOD1 in labels else 0
+    ci = labels.index(PERIOD2) if PERIOD2 in labels else n - 1
     out = []
     for rec in recs:
         row, err = validate_record(rec)
         if not row:
             continue
-        pdata = [{'qty': 0, 'unit': row['unit'], 'purchase': 0} for _ in range(n_periods)]
-        pdata[-1] = {'qty': row['qty'], 'unit': row['unit'], 'purchase': row['purchase']}
-        if row['price1']:
-            for d in pdata[:-1]:
-                d['qty'] = row['qty']
-                d['purchase'] = row['qty'] * row['price1']
+        pdata = [{'qty': 0, 'unit': row['unit'], 'purchase': 0} for _ in range(n)]
+        pdata[ci] = {'qty': row['qty'], 'unit': row['unit'], 'purchase': row['purchase']}
+        if row['price1'] and bi != ci:
+            # unit price carried as qty=1/purchase=price1 on the baseline period
+            pdata[bi] = {'qty': 1, 'unit': row['unit'], 'purchase': row['price1']}
         out.append({'account': row['account'], 'vendor': row['vendor'] + ' (manual)',
                     'item': row['item'], 'product': row['product'], 'pdata': pdata,
                     '_manual': True})
@@ -212,14 +220,18 @@ def _comparison(user):
     sel = (ds.get('selection') if ds else None) or {'years': [], 'anchor': None}
     years = [y for y in sel.get('years', []) if y in {p['id'] for p in periods}]
     anchor = sel.get('anchor') if sel.get('anchor') in {p['id'] for p in periods} else None
-    items = items + _manual_as_items(load_records(user), max(len(periods), 2))
+    items = items + _manual_as_items(load_records(user), periods)
     if not years:
-        return ds, periods, years, anchor, [], {}
+        return ds, periods, years, anchor, [], {}, []
     if len(years) == 1:
-        anchor = years[0]  # single-period view: anchor to itself, no comparison
+        # single-period view: purchase listing only, no comparison at all
+        listing = single_view_rows(items, periods, years[0])
+        return ds, periods, years, None, listing, {}, []
     rows, meta = compute_multi(items, periods, years, anchor)
-    per_year = {pid: aggregate(rows, pid) for pid in years if pid != anchor}
-    return ds, periods, years, anchor, rows, per_year
+    cmp_ids = [pid for pid in years if pid != anchor]
+    cmp_ids.sort(key=lambda pid: period_end_key(next(p for p in periods if p['id'] == pid)))
+    per_year = {pid: aggregate(rows, pid) for pid in cmp_ids}
+    return ds, periods, years, anchor, rows, per_year, cmp_ids
 
 
 def current_rows(user):
@@ -234,17 +246,15 @@ def current_rows(user):
 
 
 def analysis_payload(user):
-    ds, periods, years, anchor, rows, per_year = _comparison(user)
-    latest = None
-    cmp_ids = [pid for pid in years if pid != anchor]
-    if cmp_ids:
-        latest = max(cmp_ids, key=lambda pid: period_end_key(next(p for p in periods if p['id'] == pid)))
+    ds, periods, years, anchor, rows, per_year, cmp_ids = _comparison(user)
+    latest = cmp_ids[-1] if cmp_ids else None  # latest comparison year; anchor can be latest selected, never self-compared
     vendors = {pid: vendor_aggregate(rows, pid) for pid in cmp_ids}
     return {
         'source': ds['source'] if ds else None,
         'periods': [{'id': p['id'], 'label': p['label'], 'range': p['range']} for p in periods],
         'selection': {'years': years, 'anchor': anchor},
         'view': ('setup' if not years else ('single' if not cmp_ids else 'compare')),
+        'cmpYears': cmp_ids,
         'latest': latest,
         'headline': per_year.get(latest) if latest else None,
         'perYear': per_year,
@@ -439,22 +449,28 @@ def download():
     if denied:
         return denied
     user = current_user()
-    ds, periods, years, anchor, rows, per_year = _comparison(user)
-    if not rows or not per_year:
-        return jsonify({'error': 'nothing to export yet - select comparison periods first'}), 400
+    ds, periods, years, anchor, rows, per_year, cmp_ids = _comparison(user)
+    if not years:
+        return jsonify({'error': 'nothing to export yet - select periods first'}), 400
     plabel = {p['id']: p['label'] for p in periods}
-    latest = max(per_year, key=lambda pid: period_end_key(next(p for p in periods if p['id'] == pid)))
-    anchor_label = plabel.get(anchor, 'anchor')
-    latest_label = plabel.get(latest, 'latest')
-    flat = multi_to_flat_rows(rows, latest, anchor_label, latest_label)
-    if not flat:
-        return jsonify({'error': 'nothing to export yet'}), 400
     tmp = os.path.join(BASE, 'data', 'export.xlsx')
-    build_xlsx(flat, tmp, period1=anchor_label, period2=latest_label)
-    log_history(user, 'export', '%d rows, %s vs %s' % (len(flat), latest_label, anchor_label))
+    if not cmp_ids:
+        # single-period view: purchase listing, no comparison
+        label = plabel.get(years[0], years[0])
+        if not rows:
+            return jsonify({'error': 'nothing to export yet'}), 400
+        build_single_xlsx(rows, tmp, label)
+        log_history(user, 'export', '%d rows, %s listing' % (len(rows), label))
+        return send_file(tmp, as_attachment=True,
+                         download_name='Purchase_Price_Analysis_%s.xlsx' % label.replace(' ', '_'),
+                         mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    anchor_label = plabel.get(anchor, 'anchor')
+    build_multi_xlsx(rows, tmp, cmp_ids, anchor_label, plabel)
+    total = sum(len(multi_to_flat_rows(rows, pid, anchor_label, plabel.get(pid, pid))) for pid in cmp_ids)
+    names = '_'.join(plabel.get(pid, pid).replace(' ', '') for pid in cmp_ids)
+    log_history(user, 'export', '%d rows across %d comparisons vs %s' % (total, len(cmp_ids), anchor_label))
     return send_file(tmp, as_attachment=True,
-                     download_name='Purchase_Price_Analysis_%s_vs_%s.xlsx' % (
-                         latest_label.replace(' ', '_'), anchor_label.replace(' ', '_')),
+                     download_name='Purchase_Price_Analysis_%s_vs_%s.xlsx' % (names, anchor_label.replace(' ', '_')),
                      mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 

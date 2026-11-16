@@ -213,20 +213,19 @@ REMARK_COLORS = {'Loss': 'C00000', 'Profit': '008000', 'No change': '808080',
                  'No 2025 comparison': '808080'}
 
 
-def multi_to_flat_rows(rows, latest_pid, anchor_label, latest_label):
-    """Convert compute_multi rows for one comparison year into the legacy
-    flat-row shape build_xlsx expects, so export keeps working."""
+def multi_to_flat_rows(rows, cmp_pid, anchor_label, cmp_label):
+    """Convert compute_multi rows for one comparison period into the legacy
+    flat-row shape output_aoa/_fill_flat_sheet expect."""
     out = []
     for r in rows:
-        y = r['years'].get(latest_pid) or {}
-        if y.get('flag') in ('not_bought_cmp', 'excluded') and y.get('qty', 0) == 0:
-            continue  # not purchased in the export year: invisible per spec
-        if r.get('anchor_price') is None:
+        y = r['years'].get(cmp_pid) or {}
+        if not (y.get('qty') or 0) > 0:
+            continue  # not purchased in this period: invisible per spec
+        flag = y.get('flag')
+        if r.get('anchor_price') is None or flag == 'no_anchor':
             remarks = 'No %s price' % anchor_label
-        elif y.get('flag') == 'unit_mismatch':
+        elif flag == 'unit_changed':
             remarks = 'Unit changed'
-        elif y.get('flag') in ('no_price_cmp', 'not_bought_cmp'):
-            remarks = 'Not bought in %s' % latest_label
         elif y.get('impact') is None:
             remarks = 'No %s price' % anchor_label
         elif y['impact'] > 0:
@@ -241,10 +240,96 @@ def multi_to_flat_rows(rows, latest_pid, anchor_label, latest_label):
             'qty': y.get('qty') or 0, 'unit': y.get('unit') or r['anchor_unit'],
             'purchase': y.get('purchase') or 0,
             'price1': r['anchor_price'] or 0, 'price2': y.get('price'),
-            'diff': y.get('impact') or 0, 'pct': y.get('pct'),
-            'remarks': remarks, '_flag': None,
+            'diff': y.get('impact') or 0, 'pl': None, 'pct': y.get('pct'),
+            'remarks': remarks, '_flag': flag,
         })
     return out
+
+
+def single_view_rows(items, periods, pid):
+    """Purchase listing for one period with no comparison: every item bought
+    in that period with qty/unit/purchase/unit price."""
+    idx = {p['id']: i for i, p in enumerate(periods)}
+    i = idx.get(pid)
+    out = []
+    if i is None:
+        return out
+    for it in items:
+        if not _re.match(r'^\d+$', it.get('item') or ''):
+            continue
+        pdata = it.get('pdata') or []
+        d = pdata[i] if i < len(pdata) else {'qty': 0, 'unit': '', 'purchase': 0}
+        if not (d.get('qty') or 0) > 0:
+            continue
+        out.append({'account': it['account'], 'vendor': it['vendor'],
+                    'item': it['item'], 'product': it['product'],
+                    'qty': d['qty'], 'unit': d.get('unit') or '',
+                    'purchase': d['purchase'],
+                    'price': d['purchase'] / d['qty']})
+    return out
+
+
+def _fill_flat_sheet(wb, title, flat):
+    """One comparison sheet (legacy 13-column layout) inside a workbook."""
+    ws = wb.create_sheet(title[:31])
+    for row in output_aoa(flat):
+        ws.append(row)
+    widths = [14, 42, 12, 52, 10, 7, 12, 15, 12, 11, 12, 11, 19]
+    for i, w in enumerate(widths, 1):
+        ws.column_dimensions[chr(64 + i)].width = w
+    _style_header(ws, len(OUTPUT_HEADERS))
+    ws.freeze_panes = 'A2'
+    ws.auto_filter.ref = 'A1:%s%d' % (chr(64 + len(OUTPUT_HEADERS)), max(1, len(flat) + 1))
+    from openpyxl.styles import Alignment, Font
+    for i, r in enumerate(flat, start=2):
+        ws.cell(row=i, column=5).number_format = QTY_FMT
+        for col in (7, 8, 9, 10, 11):
+            ws.cell(row=i, column=col).number_format = MONEY_FMT
+        ws.cell(row=i, column=12).number_format = PCT_FMT
+        ws.cell(row=i, column=4).alignment = Alignment(wrap_text=True, vertical='top')
+        rem = ws.cell(row=i, column=13)
+        color = REMARK_COLORS.get(r['remarks'])
+        if color:
+            rem.font = Font(color=color, bold=r['remarks'] in ('Loss', 'Profit'))
+    return ws
+
+
+def build_multi_xlsx(rows, path, cmp_years, anchor_label, plabels):
+    """Export EVERY selected comparison year, one labeled sheet each, so a
+    multi-year selection never collapses to a single partial comparison.
+    cmp_years: ordered comparison period ids (anchor excluded)."""
+    from openpyxl import Workbook
+    wb = Workbook()
+    wb.remove(wb.active)
+    for pid in cmp_years:
+        label = plabels.get(pid, pid)
+        flat = multi_to_flat_rows(rows, pid, anchor_label, label)
+        _fill_flat_sheet(wb, '%s vs %s' % (label, anchor_label), flat)
+    wb.save(path)
+
+
+def build_single_xlsx(srows, path, label):
+    """Single-period view export: the period's purchase listing, no comparison
+    columns (no anchor chosen, nothing compared)."""
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = label[:31]
+    headers = ['Vendor Account', 'Vendor Name', 'Item', 'Product',
+               'Qty', 'Unit', 'Purchase', 'Unit price']
+    ws.append(headers)
+    for r in srows:
+        ws.append([r['account'], r['vendor'], r['item'], r['product'],
+                   r['qty'], r['unit'], r['purchase'], r['price']])
+    for i, w in enumerate([14, 42, 12, 52, 10, 7, 15, 12], 1):
+        ws.column_dimensions[chr(64 + i)].width = w
+    _style_header(ws, len(headers))
+    ws.freeze_panes = 'A2'
+    for i in range(2, len(srows) + 2):
+        ws.cell(row=i, column=5).number_format = QTY_FMT
+        for col in (7, 8):
+            ws.cell(row=i, column=col).number_format = MONEY_FMT
+    wb.save(path)
 
 
 def build_xlsx(rows, path, summary=None, period1='2025', period2='Aug 2026'):
