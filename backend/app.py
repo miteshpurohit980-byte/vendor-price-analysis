@@ -184,33 +184,94 @@ def log_history(user, action, detail=''):
         store.add_history(user['id'], action, detail)
 
 
+def _period_order(periods):
+    """Periods sorted by their RECORDED date ranges (then declared order)."""
+    return sorted(periods, key=lambda p: (period_end_key(p), p.get('n', 0)))
+
+
+def _stamp_provenance(rec, periods, selection):
+    """Stamp a manual record with the period labels+ranges it was entered
+    against, so later files can never invent a mapping for it. Baseline =
+    the selection's anchor when one is set, else the earliest period by
+    recorded date range; comparison = the latest period by date range."""
+    ordered = _period_order(periods)
+    if not ordered:
+        return rec
+    cmp_p = ordered[-1]
+    base_p = None
+    anchor = (selection or {}).get('anchor')
+    if anchor:
+        base_p = next((p for p in periods if p['id'] == anchor), None)
+    if base_p is None and len(ordered) > 1:
+        base_p = ordered[0]
+    prov = {'cmp_label': cmp_p['label'], 'cmp_range': cmp_p.get('range') or ''}
+    if base_p is not None and base_p['id'] != cmp_p['id']:
+        prov['base_label'] = base_p['label']
+        prov['base_range'] = base_p.get('range') or ''
+    rec = dict(rec)
+    rec['prov'] = prov
+    return rec
+
+
+def _find_period(periods, label, rng):
+    """Match a recorded label against current periods; when both sides carry
+    a date range they must agree. No match -> None (never a guess)."""
+    if not label:
+        return None
+    for i, p in enumerate(periods):
+        if p['label'] != label:
+            continue
+        if rng and p.get('range') and p['range'] != rng:
+            continue
+        return i
+    return None
+
+
+def _record_periods(rec, periods):
+    """(baseline index, comparison index) for a manual record, or Nones.
+    Stamped records use their stamp. UNSTAMPED records only map in legacy
+    mode, where the old fixed two-period system is their recorded origin;
+    in account mode they stay unmapped rather than inventing a baseline."""
+    prov = rec.get('prov')
+    if not prov:
+        if ACCOUNT_MODE:
+            return None, None
+        prov = {'base_label': PERIOD1, 'cmp_label': PERIOD2}
+    bi = _find_period(periods, prov.get('base_label'), prov.get('base_range') or '')
+    ci = _find_period(periods, prov.get('cmp_label'), prov.get('cmp_range') or '')
+    return bi, ci
+
+
 def _manual_as_items(recs, periods):
-    """Historic manual records were entered under the legacy 2-period scheme:
-    price1 = the record's baseline-period ('2025') unit price, qty/purchase =
-    its comparison-period ('Aug 2026') purchase. Map them ONLY onto those two
-    periods (matched by label, positional fallback) - every other period stays
-    missing rather than inventing prices for years the record says nothing
-    about. Read-only legacy; no new records can be added."""
+    """Historic manual records (read-only legacy; no add path) join the
+    comparison ONLY through their recorded period provenance. Records whose
+    comparison period is not present in the loaded file are left out of the
+    math entirely and reported as unmapped; a record with a comparison
+    period but no recoverable baseline shows with a no-anchor flag."""
     n = len(periods)
-    if n == 0:
-        return []
-    labels = [p['label'] for p in periods]
-    bi = labels.index(PERIOD1) if PERIOD1 in labels else 0
-    ci = labels.index(PERIOD2) if PERIOD2 in labels else n - 1
     out = []
+    unmapped = 0
+    if n == 0:
+        return out, len(recs)
     for rec in recs:
         row, err = validate_record(rec)
         if not row:
             continue
+        bi, ci = _record_periods(rec, periods)
+        if ci is None:
+            unmapped += 1
+            continue
         pdata = [{'qty': 0, 'unit': row['unit'], 'purchase': 0} for _ in range(n)]
         pdata[ci] = {'qty': row['qty'], 'unit': row['unit'], 'purchase': row['purchase']}
-        if row['price1'] and bi != ci:
-            # unit price carried as qty=1/purchase=price1 on the baseline period
-            pdata[bi] = {'qty': 1, 'unit': row['unit'], 'purchase': row['price1']}
+        if row['price1'] and bi is not None and bi != ci:
+            # the record's own baseline-period unit price; _carrier marks it as
+            # a price carrier ONLY - never a purchase in listings/comparisons
+            pdata[bi] = {'qty': 1, 'unit': row['unit'], 'purchase': row['price1'],
+                         '_carrier': True}
         out.append({'account': row['account'], 'vendor': row['vendor'] + ' (manual)',
                     'item': row['item'], 'product': row['product'], 'pdata': pdata,
                     '_manual': True})
-    return out
+    return out, unmapped
 
 
 def _comparison(user):
@@ -220,18 +281,19 @@ def _comparison(user):
     sel = (ds.get('selection') if ds else None) or {'years': [], 'anchor': None}
     years = [y for y in sel.get('years', []) if y in {p['id'] for p in periods}]
     anchor = sel.get('anchor') if sel.get('anchor') in {p['id'] for p in periods} else None
-    items = items + _manual_as_items(load_records(user), periods)
+    manual, unmapped = _manual_as_items(load_records(user), periods)
+    items = items + manual
     if not years:
-        return ds, periods, years, anchor, [], {}, []
+        return ds, periods, years, anchor, [], {}, [], unmapped
     if len(years) == 1:
         # single-period view: purchase listing only, no comparison at all
         listing = single_view_rows(items, periods, years[0])
-        return ds, periods, years, None, listing, {}, []
+        return ds, periods, years, None, listing, {}, [], unmapped
     rows, meta = compute_multi(items, periods, years, anchor)
     cmp_ids = [pid for pid in years if pid != anchor]
     cmp_ids.sort(key=lambda pid: period_end_key(next(p for p in periods if p['id'] == pid)))
     per_year = {pid: aggregate(rows, pid) for pid in cmp_ids}
-    return ds, periods, years, anchor, rows, per_year, cmp_ids
+    return ds, periods, years, anchor, rows, per_year, cmp_ids, unmapped
 
 
 def current_rows(user):
@@ -246,7 +308,7 @@ def current_rows(user):
 
 
 def analysis_payload(user):
-    ds, periods, years, anchor, rows, per_year, cmp_ids = _comparison(user)
+    ds, periods, years, anchor, rows, per_year, cmp_ids, unmapped = _comparison(user)
     latest = cmp_ids[-1] if cmp_ids else None  # latest comparison year; anchor can be latest selected, never self-compared
     vendors = {pid: vendor_aggregate(rows, pid) for pid in cmp_ids}
     return {
@@ -261,6 +323,7 @@ def analysis_payload(user):
         'vendors': vendors,
         'rows': rows,
         'records': load_records(user),
+        'unmappedRecords': unmapped,
         'mode': 'accounts' if ACCOUNT_MODE else 'legacy',
         'username': user['username'],
         'role': user['role'],
@@ -402,6 +465,9 @@ def add_record():
         return jsonify({'error': err}), 400
     clean = {k: rec.get(k) for k in ('vendor', 'account', 'item', 'product',
                                      'unit', 'qty', 'purchase', 'price1')}
+    ds = load_dataset(user)
+    periods, _ = flat_to_pdata(ds)
+    clean = _stamp_provenance(clean, periods, (ds or {}).get('selection'))
     if ACCOUNT_MODE:
         store.add_record(user['id'], clean)
         log_history(user, 'record-add', '%s - %s' % (rec.get('vendor'), rec.get('item')))
@@ -449,7 +515,7 @@ def download():
     if denied:
         return denied
     user = current_user()
-    ds, periods, years, anchor, rows, per_year, cmp_ids = _comparison(user)
+    ds, periods, years, anchor, rows, per_year, cmp_ids, _unmapped = _comparison(user)
     if not years:
         return jsonify({'error': 'nothing to export yet - select periods first'}), 400
     plabel = {p['id']: p['label'] for p in periods}
@@ -502,11 +568,24 @@ def restore_snapshot(snap_id):
     if not snap:
         return jsonify({'error': 'snapshot not found'}), 404
     data = snap['data'] or {}
-    save_dataset(user, {'source': data.get('source'), 'period1': PERIOD1,
-                        'period2': PERIOD2, 'items': data.get('items', [])})
+    ds = {'source': data.get('source'), 'items': data.get('items', []),
+          'selection': data.get('selection') or {'years': [], 'anchor': None}}
+    if data.get('periods'):
+        ds['periods'] = data['periods']
+    else:
+        ds['period1'] = data.get('period1') or PERIOD1
+        ds['period2'] = data.get('period2') or PERIOD2
+    save_dataset(user, ds)
     # Restore the manual records captured with the snapshot (legacy records included).
+    # Unstamped ones inherit the restored dataset's OWN recorded period labels.
+    periods, _ = flat_to_pdata(ds)
+    ordered = _period_order(periods)
     store.clear_records(user['id'])
     for rec in data.get('records', []):
+        rec = dict(rec)
+        if 'prov' not in rec and len(ordered) >= 2:
+            rec['prov'] = {'base_label': ordered[0]['label'], 'base_range': ordered[0].get('range') or '',
+                           'cmp_label': ordered[-1]['label'], 'cmp_range': ordered[-1].get('range') or ''}
         store.add_record(user['id'], rec)
     log_history(user, 'snapshot-restore', snap['label'] or '')
     return jsonify(analysis_payload(user))
@@ -685,12 +764,25 @@ def legacy_import():
     if os.path.exists(RECORDS_FILE):
         with open(RECORDS_FILE) as f:
             recs = json.load(f)
-    store.clear_records(user['id'])
+    # stamp imported records with their recorded origin: the old fixed
+    # two-period system (or the period labels the legacy dataset itself stored)
+    base_label = ds.get('period1') or PERIOD1
+    cmp_label = ds.get('period2') or PERIOD2
+    stamped = []
     for rec in recs:
+        rec = dict(rec)
+        if 'prov' not in rec:
+            rec['prov'] = {'base_label': base_label, 'base_range': '',
+                           'cmp_label': cmp_label, 'cmp_range': ''}
+        stamped.append(rec)
+    store.clear_records(user['id'])
+    for rec in stamped:
         store.add_record(user['id'], rec)
     store.add_snapshot(user['id'], 'legacy import: %s' % (ds.get('source') or 'server data'),
-                       {'source': ds.get('source'), 'items': ds.get('items', []),
-                        'records': recs})
+                       {'source': ds.get('source'), 'periods': ds.get('periods'),
+                        'period1': base_label, 'period2': cmp_label,
+                        'items': ds.get('items', []),
+                        'records': stamped})
     log_history(user, 'legacy-import', ds.get('source') or '')
     return jsonify(analysis_payload(user))
 

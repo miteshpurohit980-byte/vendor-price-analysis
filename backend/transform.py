@@ -259,7 +259,7 @@ def single_view_rows(items, periods, pid):
             continue
         pdata = it.get('pdata') or []
         d = pdata[i] if i < len(pdata) else {'qty': 0, 'unit': '', 'purchase': 0}
-        if not (d.get('qty') or 0) > 0:
+        if d.get('_carrier') or not (d.get('qty') or 0) > 0:
             continue
         out.append({'account': it['account'], 'vendor': it['vendor'],
                     'item': it['item'], 'product': it['product'],
@@ -553,6 +553,8 @@ def compute_multi(items, periods, selected, anchor):
         bought_any = False
         for pid in cmp_ids:
             d = pdata[idx[pid]] if idx[pid] < len(pdata) else {'qty': 0, 'unit': '', 'purchase': 0}
+            if d.get('_carrier'):
+                d = {'qty': 0, 'unit': d.get('unit', ''), 'purchase': 0}  # price carrier, not a purchase
             qty = d['qty']
             if qty > 0:
                 bought_any = True

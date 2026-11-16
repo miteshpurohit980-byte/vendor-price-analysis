@@ -354,12 +354,14 @@ def redesign_suite(db_url, label):
           abs(wb['2025'].cell(row=2, column=7).value - 1100.0) < 0.01, wb.sheetnames)
 
     # historic manual record maps ONLY onto its own baseline/comparison
-    # periods (2025/Aug 2026 by label); other periods stay missing
+    # periods. It is entered while 2025 is the selected anchor, so its stamp
+    # records base=2025/cmp=Aug 2026; other periods stay missing.
+    admin.put('/api/selection', json={'years': ['p1', 'p2', 'p3'], 'anchor': 'p2'},
+              headers=auth_headers(admin))
     admin.post('/api/records', json={'vendor': 'V', 'item': '78000099', 'product': 'MAN',
                                      'unit': 'Pcs', 'qty': 2, 'purchase': 500, 'price1': 200},
                headers=auth_headers(admin))
-    payload = admin.put('/api/selection', json={'years': ['p1', 'p2', 'p3'], 'anchor': 'p2'},
-                        headers=auth_headers(admin)).get_json()
+    payload = admin.get('/api/analysis').get_json()
     man = [r for r in payload['rows'] if r['item'] == '78000099']
     check('%s: manual record appears with its own baseline price' % label,
           len(man) == 1 and abs(man[0]['anchor_price'] - 200.0) < 0.01 and
@@ -367,15 +369,61 @@ def redesign_suite(db_url, label):
     payload = admin.put('/api/selection', json={'years': ['p1', 'p2'], 'anchor': 'p1'},
                         headers=auth_headers(admin)).get_json()
     man = [r for r in payload['rows'] if r['item'] == '78000099']
-    check('%s: manual record not invented into 2024' % label,
-          len(man) == 1 and man[0]['anchor_price'] is None and
-          man[0]['years']['p2']['flag'] == 'no_anchor', man)
+    check('%s: manual record not invented into unselected years' % label,
+          man == [] and
+          any(r.get('item') == '78000099' for r in payload['records']), man)
 
     # workbook item unchanged by manual mapping
     wid = [r for r in payload['rows'] if r['item'] == '78000001']
     check('%s: workbook item still anchors on selected year' % label,
           len(wid) == 1 and abs(wid[0]['anchor_price'] - 100.0) < 0.01 and
           abs(wid[0]['years']['p2']['impact'] - 100.0) < 0.01, wid)
+
+    # generic periods (2020/2022/2024) + an UNSTAMPED legacy record: the
+    # record stays visible but must NOT be mapped into any year
+    import io as _io2
+    from openpyxl import Workbook as _WB
+    wb = _WB(); ws = wb.active; ws.title = 'Input'
+    for _ in range(5):
+        ws.append([None] * 11)
+    hdr = [None] * 11
+    hdr[2] = 'Period 1: 01-01-2020 to 31-12-2020'
+    hdr[5] = 'Period 2: 01-01-2022 to 31-12-2022'
+    hdr[8] = 'Period 3 : 01-01-2024 to 31-12-2024'
+    ws.append(hdr)
+    ws.append(['Vendor account : 00000001', 'Name : GENERIC CO'] + [None] * 9)
+    ws.append(['Item number', 'Product name', 'Quantity', 'Unit', 'Purchase',
+               'Quantity', 'Unit', 'Purchase', 'Quantity', 'Unit', 'Purchase'])
+    ws.append(['78000001', 'GADGET', 10, 'Pcs', 500, 10, 'Pcs', 600, 10, 'Pcs', 700])
+    ws.append(['Total'] + [None] * 10)
+    buf = _io2.BytesIO(); wb.save(buf); buf.seek(0)
+    r = admin.post('/api/upload', data={'file': (buf, 'generic.xlsx')},
+                   content_type='multipart/form-data', headers=auth_headers(admin))
+    check('%s: generic 3-period upload works' % label, r.status_code == 200, r.get_json())
+    import db as _store
+    me2 = [u for u in admin.get('/api/admin/users').get_json()['users'] if u['username'] == 'admin'][0]
+    _store.add_record(me2['id'], {'vendor': 'OLD', 'account': '9', 'item': '78000077',
+                                  'product': 'OLD MANUAL', 'unit': 'Pcs', 'qty': 1,
+                                  'purchase': 100, 'price1': 90})  # no prov: pre-provenance era
+    payload = admin.put('/api/selection', json={'years': ['p1', 'p2', 'p3'], 'anchor': 'p1'},
+                        headers=auth_headers(admin)).get_json()
+    check('%s: unstamped legacy record visible but unmapped' % label,
+          any(r.get('item') == '78000077' for r in payload['records']) and
+          all(r['item'] != '78000077' for r in payload['rows']) and
+          payload['unmappedRecords'] >= 1,
+          {'unmapped': payload.get('unmappedRecords'),
+           'in_rows': any(r['item'] == '78000077' for r in payload['rows'])})
+    check('%s: generic anchor math unaffected by legacy record' % label,
+          len(payload['rows']) == 1 and
+          abs(payload['rows'][0]['anchor_price'] - 50.0) < 0.01 and
+          abs(payload['rows'][0]['years']['p3']['impact'] - 200.0) < 0.01,
+          payload.get('rows'))
+    # stamped record on a file lacking its periods: also unmapped, no fabrication
+    payload2 = admin.get('/api/analysis').get_json()
+    check('%s: earlier stamped record not fabricated into generic file' % label,
+          all(r['item'] != '78000099' for r in payload2['rows']) and
+          payload2['unmappedRecords'] >= 2, payload2.get('unmappedRecords'))
+
 
 
 def main():
