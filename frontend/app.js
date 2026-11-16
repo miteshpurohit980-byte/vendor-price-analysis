@@ -1,7 +1,12 @@
-/* ---------------- vendor price analysis - fullstack frontend ----------------
-   Presentation only. The Flask backend owns login, validation, Excel parsing,
-   all calculations and the Excel export (see backend/app.py + transform.py). */
-var state = { rows: [], stats: null, filter: 'all', search: '', sortCol: -1, sortDir: 1, sourceName: '', vcrit: 'spend', records: [], mode: 'legacy', username: '', role: '', csrf: '' };
+/* ------------- Purchase Price Analysis - fullstack frontend -------------
+   Presentation only. The Flask backend owns login, validation, workbook
+   parsing, all comparison math and the Excel export (backend/app.py +
+   transform.py). The user picks periods and an anchor; the server compares. */
+var state = {
+  payload: null, mode: 'legacy', username: '', role: '', csrf: '',
+  count: 2, years: [], anchor: null,       // local selection being built
+  search: '', filter: 'all'
+};
 
 /* Every mutation goes through api(): the server requires the custom-header
    marker on all writes and the session-bound CSRF token on authed writes. */
@@ -15,34 +20,24 @@ function api(url, opts) {
   return fetch(url, opts);
 }
 
-var GRID_COLS = [
-  { key: 'account', label: 'Vendor Account' },
-  { key: 'vendor', label: 'Vendor Name' },
-  { key: 'item', label: 'Item number' },
-  { key: 'product', label: 'Product name', cls: 'product' },
-  { key: 'qty', label: 'Quantity', num: true },
-  { key: 'unit', label: 'Unit' },
-  { key: 'purchase', label: 'Purchase (₹)', num: true },
-  { key: 'price2', label: 'Price in Aug 2026 (₹)', num: true },
-  { key: 'price1', label: 'Price in 2025 (₹)', num: true },
-  { key: 'diff', label: 'Difference (₹)', num: true },
-  { key: 'pl', label: 'Profit/Loss (₹)', num: true },
-  { key: 'pct', label: 'Percentage', num: true },
-  { key: 'remarks', label: 'Remarks' }
-];
-
 function inr(v, dec) {
   if (v == null) return '—';
   return Number(v).toLocaleString('en-IN', { minimumFractionDigits: dec == null ? 2 : dec, maximumFractionDigits: dec == null ? 2 : dec });
 }
 function inrShort(v) {
+  if (v == null) return '—';
   var a = Math.abs(v);
   if (a >= 1e7) return '₹' + (v / 1e7).toFixed(2) + ' Cr';
   if (a >= 1e5) return '₹' + (v / 1e5).toFixed(2) + ' L';
   return '₹' + inr(v, 0);
 }
-function pctFmt(v) { return v == null ? '—' : (v * 100).toFixed(1) + '%'; }
+function pctFmt(v) { return v == null ? '—' : (v > 0 ? '+' : '') + (v * 100).toFixed(1) + '%'; }
 function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+function plabel(pid) {
+  var p = (state.payload.periods || []).filter(function (q) { return q.id === pid; })[0];
+  return p ? p.label : pid;
+}
+
 /* ---------- login (server-verified) ---------- */
 function showApp() {
   document.getElementById('loginView').style.display = 'none';
@@ -64,17 +59,15 @@ document.getElementById('logoutBtn').addEventListener('click', function () {
   fetch('api/logout').then(function () { location.reload(); });
 });
 
-/* ---------- data: everything comes from the server ---------- */
+/* ---------- data ---------- */
 function loadAnalysis(payload) {
-  state.rows = payload.rows || [];
-  state.stats = payload.stats;
-  state.records = payload.records || [];
-  state.sourceName = payload.source;
-  state.vendorSummary = payload.vendorSummary || {};
-  state.period1 = payload.period1;
-  state.period2 = payload.period2;
-  state.sortCol = -1; state.sortDir = 1;
-  fillVendorSelect();
+  state.payload = payload;
+  var sel = payload.selection || { years: [], anchor: null };
+  state.count = Math.max(sel.years.length, Math.min(2, (payload.periods || []).length)) || 1;
+  state.years = sel.years.slice();
+  state.anchor = sel.anchor;
+  state.search = ''; state.filter = 'all';
+  var sb = document.getElementById('searchBox'); if (sb) sb.value = '';
   renderAll();
 }
 function fetchAnalysis() {
@@ -82,74 +75,8 @@ function fetchAnalysis() {
     if (p) loadAnalysis(p);
   });
 }
-function fillVendorSelect() {
-  var sel = document.getElementById('afVendor');
-  var seen = {};
-  var opts = [];
-  state.rows.forEach(function (r) {
-    if (r._added) return;
-    if (!seen[r.vendor]) { seen[r.vendor] = 1; opts.push({ name: r.vendor, account: r.account }); }
-  });
-  opts.sort(function (a, b) { return a.name.localeCompare(b.name); });
-  sel.innerHTML = opts.map(function (o) { return '<option value="' + esc(o.name) + '" data-acct="' + esc(o.account) + '">' + esc(o.name) + '</option>'; }).join('') +
-    '<option value="__new">+ New vendor</option>';
-  document.getElementById('afAccount').value = opts.length ? opts[0].account : '';
-  document.getElementById('afVendorNew').style.display = sel.value === '__new' ? 'block' : 'none';
-}
-document.getElementById('afVendor').addEventListener('change', function (e) {
-  var opt = e.target.options[e.target.selectedIndex];
-  var isNew = e.target.value === '__new';
-  document.getElementById('afVendorNew').style.display = isNew ? 'block' : 'none';
-  if (isNew) { document.getElementById('afAccount').value = ''; document.getElementById('afVendorNew').focus(); }
-  else document.getElementById('afAccount').value = opt.getAttribute('data-acct') || '';
-});
-document.getElementById('addForm').addEventListener('submit', function (e) {
-  e.preventDefault();
-  var vendor = document.getElementById('afVendor').value;
-  if (vendor === '__new') vendor = document.getElementById('afVendorNew').value.trim();
-  var body = {
-    vendor: vendor,
-    account: document.getElementById('afAccount').value.trim(),
-    item: document.getElementById('afItem').value.trim(),
-    product: document.getElementById('afProduct').value.trim(),
-    unit: document.getElementById('afUnit').value.trim(),
-    qty: document.getElementById('afQty').value,
-    purchase: document.getElementById('afPurchase').value,
-    price1: document.getElementById('afPrice1').value
-  };
-  api('api/records', { method: 'POST', body: JSON.stringify(body) })
-    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
-    .then(function (res) {
-      if (!res.ok) { alert(res.j.error || 'Could not add that record.'); return; }
-      loadAnalysis(res.j);
-      e.target.reset();
-      document.getElementById('afVendorNew').style.display = 'none';
-      fillVendorSelect();
-      document.getElementById('addedNote').textContent = 'Added item ' + body.item + ' for ' + body.vendor + '.';
-    })
-    .catch(function () { alert('Could not reach the server.'); });
-});
-function renderAddedList() {
-  var box = document.getElementById('addedList');
-  if (!state.records.length) { box.innerHTML = ''; return; }
-  box.innerHTML = state.records.map(function (r, i) {
-    return '<div class="added-item"><span class="dot"></span><span><b>' + esc(r.item) + '</b> · ' + esc(r.product) +
-      ' · ' + esc(r.vendor) + ' · ₹' + inr(parseFloat(r.purchase)) + '</span>' +
-      '<button class="del" data-i="' + i + '" type="button">Remove</button></div>';
-  }).join('') + '<button class="btn" id="clearAdded" type="button" style="margin-top:4px">Clear all added records</button>';
-  Array.prototype.forEach.call(box.querySelectorAll('.del'), function (b) {
-    b.addEventListener('click', function () {
-      api('api/records/' + b.getAttribute('data-i'), { method: 'DELETE' })
-        .then(function (r) { return r.json(); }).then(loadAnalysis);
-    });
-  });
-  document.getElementById('clearAdded').addEventListener('click', function () {
-    api('api/records', { method: 'DELETE' })
-      .then(function (r) { return r.json(); }).then(loadAnalysis);
-  });
-}
 
-/* ---------- upload: the server parses the workbook ---------- */
+/* ---------- upload ---------- */
 document.getElementById('fileInput').addEventListener('change', function (e) {
   var f = e.target.files[0];
   if (!f) return;
@@ -171,211 +98,451 @@ document.getElementById('fileInput').addEventListener('change', function (e) {
   e.target.value = '';
 });
 
-/* ---------- download: the server builds the workbook ---------- */
+/* ---------- download ---------- */
 document.getElementById('downloadBtn').addEventListener('click', function () {
   window.location = 'api/download';
 });
 
+/* ---------- selection: count -> periods (LIFO) -> anchor -> compare ---------- */
+function toggleYear(pid) {
+  var i = state.years.indexOf(pid);
+  if (i >= 0) {
+    state.years.splice(i, 1);
+    if (state.anchor === pid) state.anchor = null;   // anchor left the selection: must be picked again
+  } else if (state.years.length < state.count) {
+    state.years.push(pid);
+  } else {
+    state.years[state.years.length - 1] = pid;        // LIFO: replace the most recently picked period
+    if (state.anchor === pid) { /* still selected */ }
+    else if (state.anchor && state.years.indexOf(state.anchor) < 0) state.anchor = null;
+  }
+  renderSelection();
+}
+function renderSelection() {
+  var p = state.payload;
+  var periods = p.periods || [];
+  var card = document.getElementById('selCard');
+  card.style.display = periods.length ? '' : 'none';
+  if (!periods.length) return;
+
+  var countSel = document.getElementById('selCount');
+  countSel.innerHTML = periods.map(function (_, i) {
+    var n = i + 1;
+    return '<option value="' + n + '"' + (n === state.count ? ' selected' : '') + '>' + n + '</option>';
+  }).join('');
+
+  document.getElementById('selProgress').textContent =
+    ' - ' + state.years.length + ' of ' + state.count + ' chosen' +
+    (state.years.length >= state.count && state.count > 1 ? ' · picking another replaces your most recent pick' : '');
+
+  document.getElementById('yearChips').innerHTML = periods.map(function (per) {
+    var idx = state.years.indexOf(per.id);
+    var sel = idx >= 0;
+    return '<button type="button" class="ychip' + (sel ? ' sel' : '') + (state.anchor === per.id ? ' anchored' : '') +
+      '" data-pid="' + esc(per.id) + '">' +
+      (sel ? '<span class="yord">' + (idx + 1) + '</span>' : '') +
+      '<span class="yl">' + esc(per.label) + '</span>' +
+      (state.anchor === per.id ? ' <span style="font-size:11px;font-weight:700">· anchor</span>' : '') +
+      '<div class="yr">' + esc(per.range || '') + '</div></button>';
+  }).join('');
+  Array.prototype.forEach.call(document.querySelectorAll('#yearChips .ychip'), function (b) {
+    b.addEventListener('click', function () { toggleYear(b.getAttribute('data-pid')); });
+  });
+
+  var needAnchor = state.count >= 2 && state.years.length === state.count;
+  document.getElementById('anchorRow').style.display = needAnchor ? '' : 'none';
+  if (needAnchor) {
+    document.getElementById('anchorChips').innerHTML = state.years.map(function (pid) {
+      return '<button type="button" class="achip' + (state.anchor === pid ? ' active' : '') +
+        '" data-pid="' + esc(pid) + '">' + esc(plabel(pid)) + '</button>';
+    }).join('');
+    Array.prototype.forEach.call(document.querySelectorAll('#anchorChips .achip'), function (b) {
+      b.addEventListener('click', function () {
+        state.anchor = b.getAttribute('data-pid');
+        renderSelection();
+      });
+    });
+  }
+
+  var ready = state.years.length === state.count && (state.count === 1 || !!state.anchor);
+  var btn = document.getElementById('compareBtn');
+  btn.disabled = !ready;   // gray until the exact count (and an anchor) are chosen, then blue
+  btn.textContent = state.count === 1 ? 'Show Period' : 'Give Comparison';
+  var note = '';
+  if (state.years.length < state.count) note = 'Pick ' + (state.count - state.years.length) + ' more period' + (state.count - state.years.length > 1 ? 's' : '') + '.';
+  else if (state.count >= 2 && !state.anchor) note = 'Now pick the anchor period.';
+  document.getElementById('selNote').textContent = note;
+  document.getElementById('selNote').style.marginLeft = '10px';
+  document.getElementById('selNote').style.fontSize = '12px';
+  document.getElementById('selNote').style.color = 'var(--muted)';
+}
+document.getElementById('selCount').addEventListener('change', function (e) {
+  state.count = +e.target.value;
+  while (state.years.length > state.count) state.years.shift();  // keep the most recent picks
+  if (state.anchor && state.years.indexOf(state.anchor) < 0) state.anchor = null;
+  if (state.count === 1) state.anchor = null;
+  renderSelection();
+});
+document.getElementById('compareBtn').addEventListener('click', function () {
+  var body = { years: state.years.slice(), anchor: state.count === 1 ? null : state.anchor };
+  api('api/selection', { method: 'PUT', body: JSON.stringify(body) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) { alert(res.j.error || 'Could not save that selection.'); return; }
+      loadAnalysis(res.j);
+    })
+    .catch(function () { alert('Could not reach the server.'); });
+});
+
 /* ---------- rendering ---------- */
 function renderAll() {
-  var has = state.rows.length > 0;
-  document.getElementById('emptyState').style.display = has ? 'none' : '';
-  document.getElementById('dataView').style.display = has ? '' : 'none';
-  document.getElementById('dataView2').style.display = has ? '' : 'none';
-  document.getElementById('downloadBtn').disabled = !has;
-  renderAddedList();
-  if (!has) { document.getElementById('sourceNote').textContent = ''; return; }
-  renderKpis(); renderTakeaways(); renderVendors(); renderMovement(); renderTop(); renderGrid();
-  document.getElementById('sourceNote').textContent =
-    (state.sourceName ? 'Source: ' + state.sourceName + ' · ' : '') +
-    'Period 1: ' + state.period1 +
-    ' · Period 2: ' + state.period2 + ' · Values in INR.';
+  var p = state.payload;
+  var hasFile = (p.periods || []).length > 0;
+  var view = p.view || 'setup';
+  document.getElementById('emptyState').style.display = hasFile ? 'none' : '';
+  document.getElementById('compareView').style.display = view === 'compare' ? '' : 'none';
+  document.getElementById('singleView').style.display = view === 'single' ? '' : 'none';
+  document.getElementById('calcCard').style.display = hasFile ? '' : 'none';
+  document.getElementById('downloadBtn').disabled = view === 'setup';
+  renderSelection();
+  renderRecords();
+  renderPeriodLine();
+  if (view === 'compare') renderCompare();
+  if (view === 'single') renderSingle();
+  renderSourceNote();
 }
 
-document.getElementById('emptyAddBtn').addEventListener('click', function () {
-  document.getElementById('addCard').scrollIntoView({ behavior: 'smooth' });
-});
+function renderPeriodLine() {
+  var p = state.payload;
+  var t = 'Choose the periods to compare';
+  if (p.view === 'compare') {
+    t = 'Comparing ' + p.cmpYears.map(plabel).join(', ') + ' against ' + plabel(p.selection.anchor) + ' (anchor)';
+  } else if (p.view === 'single') {
+    t = plabel(p.selection.years[0]) + ' purchases - no comparison selected';
+  }
+  document.getElementById('periodLine').textContent = t;
+}
 
-function renderKpis() {
-  var s = state.stats;
-  var vendorCount = Object.keys(s.vendors).length;
-  var vendorNote = s.vendorsTotal && s.vendorsTotal !== vendorCount
-    ? s.itemCount + ' items · ' + s.vendorsActive + ' of ' + s.vendorsTotal + ' vendors bought in Aug'
-    : s.itemCount + ' items · ' + vendorCount + ' vendors';
-  var cards = [
-    { label: 'August 2026 spend', value: inrShort(s.totalSpend),
-      note: vendorNote },
-    { label: 'Extra cost from price increases', value: inrShort(s.extraCost), neg: true,
-      note: 'vs the same quantities at 2025 prices' },
-    { label: 'Items that cost more', value: s.upCount + ' of ' + s.comparableCount,
-      note: s.flatCount + ' unchanged · ' + s.downCount + ' cheaper' },
-    { label: 'Spend without 2025 baseline', value: inrShort(s.newSpend),
-      note: s.newCount + ' items with no 2025 record · ' + Math.round(s.newSpend / s.totalSpend * 100) + '% of spend' }
-  ];
-  document.getElementById('kpis').innerHTML = cards.map(function (c) {
+function renderSourceNote() {
+  var p = state.payload;
+  var ranges = (p.periods || []).map(function (q) { return q.label + ' (' + q.range + ')'; }).join(' · ');
+  document.getElementById('sourceNote').textContent =
+    (p.source ? 'Source: ' + p.source + ' · ' : '') + (ranges ? 'Periods: ' + ranges + ' · ' : '') + 'Values in INR.';
+}
+
+/* ---------- compare view ---------- */
+function renderCompare() {
+  var p = state.payload;
+  var latest = p.latest, h = p.headline || {};
+  var alab = plabel(p.selection.anchor), llab = plabel(latest);
+  var rows = p.rows || [];
+
+  // spend per comparison year + movement counts for the latest year
+  var spend = {};
+  var up = 0, down = 0, flat = 0, flagged = 0;
+  rows.forEach(function (r) {
+    (p.cmpYears || []).forEach(function (pid) {
+      var y = r.years[pid];
+      if (y && y.qty > 0) spend[pid] = (spend[pid] || 0) + y.purchase;
+    });
+    var ly = r.years[latest];
+    if (!ly || !(ly.qty > 0)) return;
+    if (ly.flag) { flagged++; return; }
+    if (ly.impact > 0) up++; else if (ly.impact < 0) down++; else flat++;
+  });
+
+  var cov = h.coverage != null ? Math.round(h.coverage * 100) : null;
+  document.getElementById('kpis').innerHTML = [
+    { label: llab + ' spend', value: inrShort(spend[latest] || 0),
+      note: rows.length + ' items bought across the selected periods' },
+    { label: 'Price impact in ' + llab + ' vs ' + alab,
+      value: (h.impact != null && h.impact !== 0 ? (h.impact > 0 ? '+' : '') : '') + inrShort(h.impact),
+      cls: h.impact > 0 ? 'neg' : (h.impact < 0 ? 'pos' : ''),
+      note: h.impact > 0 ? 'extra cost at ' + llab + ' quantities' : (h.impact < 0 ? 'savings at ' + llab + ' quantities' : 'no net movement') },
+    { label: 'Price change, ' + llab + ' vs ' + alab,
+      value: pctFmt(h.pct),
+      cls: h.pct > 0 ? 'neg' : (h.pct < 0 ? 'pos' : ''),
+      note: cov != null ? 'covers ' + cov + '% of ' + llab + ' spend (items with an anchor price)' : 'no comparable spend in ' + llab },
+    { label: 'Items in ' + llab, value: up + ' up · ' + down + ' down',
+      note: flat + ' unchanged · ' + flagged + ' flagged (no anchor price or unit changed)' }
+  ].map(function (c) {
     return '<div class="kpi"><div class="label">' + c.label + '</div>' +
-      '<div class="value' + (c.neg ? ' neg' : '') + '">' + c.value + '</div>' +
+      '<div class="value' + (c.cls ? ' ' + c.cls : '') + '">' + c.value + '</div>' +
       '<div class="note">' + c.note + '</div></div>';
   }).join('');
-}
 
-function renderTakeaways() {
-  var s = state.stats;
-  var vs = Object.keys(s.vendors).map(function (k) { return s.vendors[k]; });
-  vs.sort(function (a, b) { return b.extra - a.extra; });
-  var topV = vs[0];
-  var topName = Object.keys(s.vendors).filter(function (k) { return s.vendors[k] === topV; })[0];
-  var pctOfImpact = s.extraCost ? Math.round(topV.extra / s.extraCost * 100) : 0;
-  var basketPct = s.baselineSpend ? Math.round(s.extraCost / s.baselineSpend * 100) : 0;
-  var newShare = Math.round(s.newSpend / s.totalSpend * 100);
-  document.getElementById('takeaways').innerHTML =
-    '<li>In August 2026 the company spent <strong>' + inrShort(s.totalSpend) + '</strong> across <strong>' +
-      s.itemCount + ' items</strong> from <strong>' + vs.length + ' vendors</strong>.</li>' +
-    '<li>Of the <strong>' + s.comparableCount + '</strong> items also bought in 2025, <strong>' + s.upCount +
-      ' cost more per unit and ' + s.downCount + ' cost less</strong>. At 2025 prices the same August quantities would have cost about <strong>' +
-      inrShort(s.extraCost) + '</strong> less - roughly ' + basketPct + '% of that basket.</li>' +
-    '<li><strong>' + esc(topName) + '</strong> alone accounts for <strong>' + inrShort(topV.extra) + '</strong> (' +
-      pctOfImpact + '%) of the increase - the first vendor whose pricing is worth reviewing.</li>' +
-    '<li><strong>' + inrShort(s.newSpend) + ' (' + newShare + '% of spend)</strong> went to ' + s.newCount +
-      ' items with no 2025 purchase record in this data, so their prices cannot be compared against a baseline yet.</li>';
-}
-
-var CRIT_LABELS = { spend: 'August 2026 spend', extra: 'cost above 2025 level', upItems: 'number of price increases', items: 'item count' };
-function renderVendors() {
-  var s = state.stats;
-  var crit = state.vcrit;
-  var summary = state.vendorSummary || s.vendors;
-  var active = Object.keys(summary).filter(function (n) { return summary[n].items > 0; });
-  var inactive = Object.keys(summary).filter(function (n) { return !summary[n].items; }).sort();
-  var names = active.sort(function (a, b) { return summary[b][crit] - summary[a][crit]; });
-  var shown = names.slice(0, 20);
-  var total = names.length + inactive.length;
-  document.getElementById('vendorCount').textContent = total + ' vendors in this data · ' +
-    names.length + ' with Aug 2026 purchases' +
-    (names.length > 20 ? ' · showing top 20 by ' + CRIT_LABELS[crit] : ' · ranked by ' + CRIT_LABELS[crit]) +
-    (inactive.length ? ' · ' + inactive.length + ' with no Aug purchases' : '');
-  var max = shown.length ? summary[shown[0]][crit] : 1;
-  if (!(max > 0)) max = 1;
-  var html = shown.map(function (n, i) {
-    var v = summary[n];
-    var ranked = crit === 'spend' ? '₹' + inr(v.spend, 0) : (crit === 'extra' ? (v.extra > 0 ? '₹' + inr(v.extra, 0) : '—') : v[crit]);
-    return '<tr><td>' + (i + 1) + '</td><td>' + esc(n) + '<br><span style="color:var(--muted);font-size:12px">' + v.account + '</span></td>' +
-      '<td class="num">₹' + inr(v.spend, 0) + '</td>' +
-      '<td class="num">' + v.items + '</td>' +
-      '<td class="num">' + (v.upItems || '—') + '</td>' +
-      '<td class="num ' + (v.extra > 0 ? 'neg' : '') + '">' + (v.extra > 0 ? '₹' + inr(v.extra, 0) : '—') + '</td>' +
-      '<td class="bar-cell"><div class="bar" style="width:' + Math.max(2, v[crit] / max * 100) + '%"></div>' +
-      '<span style="font-size:12px;color:var(--muted)">' + ranked + '</span></td></tr>';
-  }).join('');
-  html += inactive.map(function (n) {
-    var v = summary[n];
-    return '<tr><td>—</td><td>' + esc(n) + '<br><span style="color:var(--muted);font-size:12px">' + v.account + '</span></td>' +
-      '<td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td>' +
-      '<td class="bar-cell"><span style="font-size:12px;color:var(--muted);font-style:italic">No Aug 2026 purchases' +
-      (v.spend2025 > 0 ? ' · ' + '₹' + inr(v.spend2025, 0) + ' in 2025' : '') + '</span></td></tr>';
-  }).join('');
-  document.querySelector('#vendorTable tbody').innerHTML = html;
-}
-Array.prototype.forEach.call(document.querySelectorAll('.vchip'), function (chip) {
-  chip.addEventListener('click', function () {
-    document.querySelector('.vchip.active').classList.remove('active');
-    chip.classList.add('active');
-    state.vcrit = chip.getAttribute('data-crit');
-    renderVendors();
+  // takeaways
+  var tv = ['<li>In <strong>' + esc(llab) + '</strong> the loaded items cost <strong>' + inrShort(spend[latest] || 0) + '</strong> across <strong>' + rows.length + ' items</strong>.</li>'];
+  if (h.impact != null) {
+    tv.push('<li>At <strong>' + esc(alab) + '</strong> (anchor) prices, the same ' + esc(llab) + ' quantities would have cost <strong>' +
+      inrShort(Math.abs(h.impact)) + (h.impact >= 0 ? ' less' : ' more') + '</strong> - a ' + pctFmt(h.pct) +
+      ' price change' + (cov != null ? ', covering ' + cov + '% of ' + esc(llab) + ' spend' : '') + '.</li>');
+  }
+  (p.cmpYears || []).slice(0, -1).forEach(function (pid) {
+    var a = p.perYear[pid];
+    if (a && a.impact != null) {
+      tv.push('<li>' + esc(plabel(pid)) + ' vs anchor: <strong>' + (a.impact >= 0 ? '+' : '') + inrShort(a.impact) +
+        '</strong> (' + pctFmt(a.pct) + (a.coverage != null ? ', ' + Math.round(a.coverage * 100) + '% coverage' : '') + ').</li>');
+    }
   });
-});
+  if (flagged) tv.push('<li><strong>' + flagged + ' items</strong> in ' + esc(llab) + ' cannot be compared (no anchor price or a changed unit) and are excluded from the percentages.</li>');
+  document.getElementById('takeaways').innerHTML = tv.join('');
 
-function renderMovement() {
-  var s = state.stats;
-  var t = s.upCount + s.flatCount + s.downCount || 1;
-  var segs = [
-    { n: s.upCount, label: 'Price increased', color: '#b91c1c' },
-    { n: s.flatCount, label: 'No change', color: '#94a3b8' },
-    { n: s.downCount, label: 'Price decreased', color: '#15803d' }
-  ];
-  document.getElementById('movebar').innerHTML = segs.map(function (g) {
-    var w = g.n / t * 100;
-    return w ? '<div style="width:' + w + '%;background:' + g.color + '">' + g.n + '</div>' : '';
-  }).join('');
-  document.getElementById('moveLegend').innerHTML =
-    '<span>Items also bought in 2025: <b>' + t + '</b></span>' + segs.map(function (g) {
-      return '<span><b style="color:' + g.color + '">' + g.n + '</b> ' + g.label.toLowerCase() + '</span>';
+  renderCharts(rows);
+  renderTopTables(rows);
+  renderGrid(rows);
+}
+
+/* grouped vertical bar charts: x = item/vendor, y = rupee impact, one bar per comparison period */
+var YEAR_COLORS = ['#1d4ed8', '#7c3aed', '#0d9488', '#d97706', '#db2777'];
+function drawGroupedBars(elId, legendId, groups) {
+  var el = document.getElementById(elId);
+  var legend = document.getElementById(legendId);
+  if (!groups.length) { el.innerHTML = '<p class="chart-note">Nothing to chart yet.</p>'; legend.innerHTML = ''; return; }
+  var years = (state.payload.cmpYears || []);
+  legend.innerHTML =
+    '<span><span class="sw" style="background:var(--bad)"></span>extra cost vs anchor</span>' +
+    '<span><span class="sw" style="background:var(--good)"></span>savings vs anchor</span>' +
+    years.map(function (pid, i) {
+      return '<span><b style="border-bottom:3px solid ' + YEAR_COLORS[i % YEAR_COLORS.length] + '">' + esc(plabel(pid)) + '</b></span>';
     }).join('');
+
+  var W = Math.max(560, groups.length * (years.length * 18 + 46)), H = 300, padT = 26, padB = 46, padL = 74, padR = 10;
+  var lo = 0, hi = 0;
+  groups.forEach(function (g) { g.vals.forEach(function (v) { if (v != null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }); });
+  if (hi <= 0) hi = 1; if (lo >= 0) lo = 0;
+  var span = hi - lo || 1;
+  var y0 = padT + (hi / span) * (H - padT - padB);   // zero line
+  function Y(v) { return y0 - (v / span) * (H - padT - padB); }
+  function yTick(v) {
+    return '<line x1="' + padL + '" y1="' + Y(v) + '" x2="' + (W - padR) + '" y2="' + Y(v) + '" stroke="#e2e8f0"/>' +
+      '<text x="' + (padL - 6) + '" y="' + (Y(v) + 4) + '" text-anchor="end" font-size="10" fill="#64748b">' + inrShort(v) + '</text>';
+  }
+  var ticks = [hi, hi / 2, 0, lo / 2, lo].filter(function (v, i, a) { return a.indexOf(v) === i; });
+  var slot = (W - padL - padR) / groups.length;
+  var bw = Math.min(16, (slot - 14) / Math.max(years.length, 1));
+  var s = '<svg width="' + W + '" height="' + H + '" role="img">';
+  s += ticks.map(yTick).join('');
+  s += '<line x1="' + padL + '" y1="' + y0 + '" x2="' + (W - padR) + '" y2="' + y0 + '" stroke="#94a3b8"/>';
+  groups.forEach(function (g, gi) {
+    var gx = padL + gi * slot + slot / 2;
+    var total = years.length * bw;
+    g.vals.forEach(function (v, yi) {
+      if (v == null) return;
+      var x = gx - total / 2 + yi * bw;
+      var y = Y(Math.max(v, 0)), hgt = Math.abs(Y(v) - y0);
+      var color = v > 0 ? 'var(--bad)' : (v < 0 ? 'var(--good)' : '#94a3b8');
+      s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + (bw - 2) + '" height="' + Math.max(hgt, 1).toFixed(1) +
+        '" fill="' + color + '" stroke="' + YEAR_COLORS[yi % YEAR_COLORS.length] + '" stroke-width="1.5">' +
+        '<title>' + esc(g.name) + ' · ' + esc(plabel(years[yi])) + ': ' + (v > 0 ? '+' : '') + inrShort(v) + '</title></rect>';
+    });
+    s += '<text x="' + gx + '" y="' + (H - padB + 16) + '" text-anchor="middle" font-size="10" fill="#334155">' +
+      esc(g.name.length > 14 ? g.name.slice(0, 13) + '…' : g.name) + '</text>';
+    s += '<text x="' + gx + '" y="' + (H - padB + 30) + '" text-anchor="middle" font-size="9" fill="#94a3b8">' + esc(g.sub || '') + '</text>';
+  });
+  s += '</svg>';
+  el.innerHTML = s;
 }
 
-function renderTop() {
-  var rows = state.rows.filter(function (r) { return r.remarks === 'Loss'; })
-    .sort(function (a, b) { return a.pl - b.pl; }).slice(0, 5);
-  document.querySelector('#topTable tbody').innerHTML = rows.map(function (r) {
-    return '<tr><td>' + esc(r.item) + '</td><td class="product">' + esc(r.product) + '</td>' +
-      '<td>' + esc(r.vendor) + '</td>' +
-      '<td class="num">₹' + inr(r.price1) + '</td><td class="num">₹' + inr(r.price2) + '</td>' +
-      '<td class="num neg">' + pctFmt(r.pct) + '</td><td class="num neg">₹' + inr(-r.pl, 0) + '</td></tr>';
-  }).join('');
-}
+function renderCharts(rows) {
+  var p = state.payload, years = p.cmpYears || [];
+  function maxAbs(vals) { return Math.max.apply(null, vals.map(function (v) { return Math.abs(v == null ? 0 : v); })); }
+  var items = rows.map(function (r) {
+    return { name: r.item, sub: r.vendor, vals: years.map(function (pid) { var y = r.years[pid]; return y && y.impact != null ? y.impact : null; }) };
+  }).filter(function (g) { return maxAbs(g.vals) > 0; });
+  items.sort(function (a, b) { return maxAbs(b.vals) - maxAbs(a.vals); });
+  drawGroupedBars('itemChart', 'itemChartLegend', items.slice(0, 10));
 
-function pillFor(rem) {
-  if (rem === 'Loss') return '<span class="pill loss">Price up</span>';
-  if (rem === 'Profit') return '<span class="pill profit">Price down</span>';
-  if (rem === 'No change') return '<span class="pill flat">No change</span>';
-  return '<span class="pill new">No 2025 baseline</span>';
-}
-
-function renderGrid() {
-  var head = document.getElementById('gridHead');
-  head.innerHTML = GRID_COLS.map(function (c, i) {
-    var arrow = state.sortCol === i ? (state.sortDir === 1 ? ' ▲' : ' ▼') : '';
-    return '<th class="sortable' + (c.num ? ' num' : '') + '" data-col="' + i + '">' + c.label + arrow + '</th>';
-  }).join('');
-  Array.prototype.forEach.call(head.children, function (th) {
-    th.addEventListener('click', function () {
-      var i = +th.getAttribute('data-col');
-      if (state.sortCol === i) state.sortDir *= -1; else { state.sortCol = i; state.sortDir = 1; }
-      renderGrid();
+  var vendors = {};
+  rows.forEach(function (r) {
+    if (!vendors[r.vendor]) vendors[r.vendor] = { name: r.vendor, sub: '', vals: years.map(function () { return 0; }), seen: years.map(function () { return false; }) };
+    years.forEach(function (pid, yi) {
+      var y = r.years[pid];
+      if (y && y.impact != null) { vendors[r.vendor].vals[yi] += y.impact; vendors[r.vendor].seen[yi] = true; }
     });
   });
+  var vlist = Object.keys(vendors).map(function (k) {
+    var v = vendors[k];
+    v.vals = v.vals.map(function (val, i) { return v.seen[i] ? val : null; });
+    return v;
+  }).filter(function (g) { return maxAbs(g.vals) > 0; });
+  vlist.sort(function (a, b) { return maxAbs(b.vals) - maxAbs(a.vals); });
+  drawGroupedBars('vendorChart', 'vendorChartLegend', vlist.slice(0, 10));
+}
+
+/* top-20 tables with a % column per comparison year */
+function renderTopTables(rows) {
+  var p = state.payload, years = p.cmpYears || [], latest = p.latest;
+  function yearCols() {
+    return years.map(function (pid) {
+      return '<th class="num">' + esc(plabel(pid)) + ' impact (₹)</th><th class="num">' + esc(plabel(pid)) + ' %</th>';
+    }).join('');
+  }
+  function impactCell(y) {
+    if (!y || !(y.qty > 0)) return '<td class="num">—</td><td class="num">—</td>';
+    if (y.flag === 'unit_changed') return '<td class="num" colspan="2" style="color:var(--muted);font-style:italic">unit changed</td>';
+    if (y.impact == null) return '<td class="num" colspan="2" style="color:var(--muted);font-style:italic">no anchor price</td>';
+    return '<td class="num ' + (y.impact > 0 ? 'neg' : (y.impact < 0 ? 'pos' : '')) + '">' + (y.impact > 0 ? '+' : '') + inr(y.impact, 0) + '</td>' +
+      '<td class="num ' + (y.pct > 0 ? 'neg' : (y.pct < 0 ? 'pos' : '')) + '">' + pctFmt(y.pct) + '</td>';
+  }
+  var byLatest = rows.slice().sort(function (a, b) {
+    var av = a.years[latest] && a.years[latest].impact != null ? Math.abs(a.years[latest].impact) : -1;
+    var bv = b.years[latest] && b.years[latest].impact != null ? Math.abs(b.years[latest].impact) : -1;
+    return bv - av;
+  }).slice(0, 20);
+  var ti = document.getElementById('topItemsTable');
+  ti.querySelector('thead').innerHTML = '<tr><th>Item</th><th>Product</th><th>Vendor</th><th class="num">' + esc(plabel(p.selection.anchor)) + ' price (₹)</th>' + yearCols() + '</tr>';
+  ti.querySelector('tbody').innerHTML = byLatest.map(function (r) {
+    return '<tr><td>' + esc(r.item) + '</td><td class="product">' + esc(r.product) + '</td><td>' + esc(r.vendor) + '</td>' +
+      '<td class="num">' + inr(r.anchor_price) + '</td>' + years.map(function (pid) { return impactCell(r.years[pid]); }).join('') + '</tr>';
+  }).join('');
+
+  var tv = document.getElementById('topVendorsTable');
+  var vagg = p.vendors || {};
+  var vnames = {};
+  years.forEach(function (pid) {
+    Object.keys(vagg[pid] || {}).forEach(function (name) {
+      if (!vnames[name]) vnames[name] = {};
+      vnames[name][pid] = vagg[pid][name];
+    });
+  });
+  var vlist = Object.keys(vnames).sort(function (a, b) {
+    var av = vnames[a][latest] && vnames[a][latest].impact != null ? Math.abs(vnames[a][latest].impact) : -1;
+    var bv = vnames[b][latest] && vnames[b][latest].impact != null ? Math.abs(vnames[b][latest].impact) : -1;
+    return bv - av;
+  }).slice(0, 20);
+  tv.querySelector('thead').innerHTML = '<tr><th>Vendor</th><th class="num">' + esc(plabel(latest)) + ' spend (₹)</th>' + yearCols() + '</tr>';
+  tv.querySelector('tbody').innerHTML = vlist.map(function (name) {
+    var cells = years.map(function (pid) {
+      var v = vnames[name][pid];
+      if (!v) return '<td class="num">—</td><td class="num">—</td>';
+      var imp = v.impact != null ? (v.impact > 0 ? '+' : '') + inr(v.impact, 0) : '—';
+      var pct = v.pct != null ? pctFmt(v.pct) + (v.coverage != null ? ' ·' : '') : '—';
+      var note = v.coverage != null && v.pct != null ? ' <span style="color:var(--muted);font-size:11px">(' + Math.round(v.coverage * 100) + '% cov)</span>' : '';
+      return '<td class="num ' + (v.impact > 0 ? 'neg' : (v.impact < 0 ? 'pos' : '')) + '">' + imp + '</td>' +
+        '<td class="num ' + (v.pct > 0 ? 'neg' : (v.pct < 0 ? 'pos' : '')) + '">' + pct + note + '</td>';
+    }).join('');
+    return '<tr><td>' + esc(name) + '</td><td class="num">' + inr(vnames[name][latest] ? vnames[name][latest].spend : null, 0) + '</td>' + cells + '</tr>';
+  }).join('');
+}
+
+/* item detail grid */
+function flagPill(y) {
+  if (y.flag === 'unit_changed') return '<span class="pill new">Unit changed</span>';
+  return '<span class="pill new">No anchor price</span>';
+}
+function renderGrid(rows) {
+  var p = state.payload, years = p.cmpYears || [], latest = p.latest;
+  var head = ['<th>Vendor Account</th><th>Vendor Name</th><th>Item number</th><th>Product name</th>',
+    '<th class="num">' + esc(plabel(p.selection.anchor)) + ' price (₹)</th><th>Unit</th>'];
+  years.forEach(function (pid) {
+    head.push('<th class="num">' + esc(plabel(pid)) + ' qty</th><th class="num">' + esc(plabel(pid)) + ' price (₹)</th>' +
+      '<th class="num">Impact (₹)</th><th class="num">%</th><th>Note</th>');
+  });
+  document.getElementById('gridHead').innerHTML = head.join('');
 
   var q = state.search.toLowerCase();
-  var rows = state.rows.filter(function (r) {
-    if (state.filter === 'loss' && r.remarks !== 'Loss') return false;
-    if (state.filter === 'flat' && r.remarks !== 'No change') return false;
-    if (state.filter === 'new' && r.remarks !== 'No 2025 comparison') return false;
+  var shown = rows.filter(function (r) {
+    var ly = r.years[latest];
+    if (state.filter === 'up' && !(ly && ly.impact > 0)) return false;
+    if (state.filter === 'down' && !(ly && ly.impact < 0)) return false;
+    if (state.filter === 'flagged' && !(ly && ly.flag)) return false;
     if (q && (r.item + ' ' + r.product + ' ' + r.vendor).toLowerCase().indexOf(q) < 0) return false;
     return true;
   });
-  if (state.sortCol >= 0) {
-    var key = GRID_COLS[state.sortCol].key;
-    rows = rows.slice().sort(function (a, b) {
-      var x = a[key], y = b[key];
-      if (x == null) return 1; if (y == null) return -1;
-      return (typeof x === 'number' ? x - y : String(x).localeCompare(String(y))) * state.sortDir;
+  document.getElementById('rowCount').textContent = shown.length + ' of ' + rows.length + ' rows';
+  document.getElementById('gridBody').innerHTML = shown.map(function (r) {
+    var tds = ['<td>' + esc(r.account) + '</td><td>' + esc(r.vendor) + '</td><td>' + esc(r.item) + '</td>',
+      '<td class="product">' + esc(r.product) + '</td>',
+      '<td class="num">' + inr(r.anchor_price) + '</td><td>' + esc(r.anchor_unit || '') + '</td>'];
+    years.forEach(function (pid) {
+      var y = r.years[pid];
+      if (!y || !(y.qty > 0)) { tds.push('<td class="num">—</td><td class="num">—</td><td class="num">—</td><td class="num">—</td><td></td>'); return; }
+      tds.push('<td class="num">' + inr(y.qty, y.qty % 1 ? 2 : 0) + '</td>',
+        '<td class="num">' + inr(y.price) + '</td>',
+        '<td class="num ' + (y.impact > 0 ? 'neg' : (y.impact < 0 ? 'pos' : '')) + '">' + (y.impact == null ? '—' : (y.impact > 0 ? '+' : '') + inr(y.impact, 0)) + '</td>',
+        '<td class="num ' + (y.pct > 0 ? 'neg' : (y.pct < 0 ? 'pos' : '')) + '">' + pctFmt(y.pct) + '</td>',
+        '<td>' + (y.flag ? flagPill(y) : (y.impact > 0 ? '<span class="pill loss">Price up</span>' : (y.impact < 0 ? '<span class="pill profit">Price down</span>' : '<span class="pill flat">No change</span>'))) + '</td>');
     });
-  }
-  document.getElementById('rowCount').textContent = rows.length + ' of ' + state.rows.length + ' rows';
-  document.getElementById('gridBody').innerHTML = rows.map(function (r) {
-    return '<tr><td>' + esc(r.account) + '</td><td>' + esc(r.vendor) + '</td><td>' +
-      (r._added ? '<span class="dot" title="Added record"></span>' : '') + esc(r.item) + '</td>' +
-      '<td class="product">' + esc(r.product) + '</td>' +
-      '<td class="num">' + inr(r.qty, r.qty % 1 ? 2 : 0) + '</td><td>' + esc(r.unit) + '</td>' +
-      '<td class="num">' + inr(r.purchase) + '</td>' +
-      '<td class="num">' + inr(r.price2) + '</td><td class="num">' + inr(r.price1) + '</td>' +
-      '<td class="num ' + (r.diff < 0 ? 'neg' : (r.diff > 0 ? 'pos' : '')) + '">' + (r.diff == null ? '—' : inr(r.diff)) + '</td>' +
-      '<td class="num ' + (r.pl < 0 ? 'neg' : (r.pl > 0 ? 'pos' : '')) + '">' + (r.pl == null ? '—' : inr(r.pl)) + '</td>' +
-      '<td class="num">' + pctFmt(r.pct) + '</td><td>' + pillFor(r.remarks) + '</td></tr>';
+    return '<tr>' + tds.join('') + '</tr>';
+  }).join('');
+}
+document.getElementById('searchBox').addEventListener('input', function (e) {
+  state.search = e.target.value;
+  if (state.payload && state.payload.view === 'compare') renderGrid(state.payload.rows || []);
+});
+Array.prototype.forEach.call(document.querySelectorAll('.fchip'), function (chip) {
+  chip.addEventListener('click', function () {
+    document.querySelector('.fchip.active').classList.remove('active');
+    chip.classList.add('active');
+    state.filter = chip.getAttribute('data-filter');
+    if (state.payload && state.payload.view === 'compare') renderGrid(state.payload.rows || []);
+  });
+});
+
+/* ---------- single-period view ---------- */
+function renderSingle() {
+  var p = state.payload, rows = p.rows || [];
+  var label = plabel(p.selection.years[0]);
+  var spend = rows.reduce(function (a, r) { return a + r.purchase; }, 0);
+  var vendors = {};
+  rows.forEach(function (r) {
+    if (!vendors[r.vendor]) vendors[r.vendor] = { items: 0, spend: 0 };
+    vendors[r.vendor].items++; vendors[r.vendor].spend += r.purchase;
+  });
+  document.getElementById('singleKpis').innerHTML = [
+    { label: label + ' spend', value: inrShort(spend), note: rows.length + ' items from ' + Object.keys(vendors).length + ' vendors' },
+    { label: 'Comparison', value: 'None', note: 'Select 2 or more periods and an anchor to compare prices' }
+  ].map(function (c) {
+    return '<div class="kpi"><div class="label">' + c.label + '</div><div class="value">' + c.value + '</div><div class="note">' + c.note + '</div></div>';
+  }).join('');
+  document.getElementById('singleTitle').textContent = label + ' purchases';
+  document.querySelector('#singleTable tbody').innerHTML = rows.map(function (r) {
+    return '<tr><td>' + esc(r.account) + '</td><td>' + esc(r.vendor) + '</td><td>' + esc(r.item) + '</td>' +
+      '<td class="product">' + esc(r.product) + '</td><td class="num">' + inr(r.qty, r.qty % 1 ? 2 : 0) + '</td>' +
+      '<td>' + esc(r.unit) + '</td><td class="num">' + inr(r.purchase) + '</td><td class="num">' + inr(r.price) + '</td></tr>';
+  }).join('');
+  var vlist = Object.keys(vendors).sort(function (a, b) { return vendors[b].spend - vendors[a].spend; });
+  document.querySelector('#singleVendorTable tbody').innerHTML = vlist.map(function (n) {
+    return '<tr><td>' + esc(n) + '</td><td class="num">' + vendors[n].items + '</td><td class="num">' + inr(vendors[n].spend) + '</td></tr>';
   }).join('');
 }
 
-document.getElementById('searchBox').addEventListener('input', function (e) {
-  state.search = e.target.value; renderGrid();
-});
-
+/* ---------- manual records: read-only legacy display ---------- */
+function renderRecords() {
+  var p = state.payload;
+  var recs = p.records || [];
+  var card = document.getElementById('recordsCard');
+  card.style.display = recs.length ? '' : 'none';
+  if (!recs.length) return;
+  var note = document.getElementById('recordsNote');
+  if (p.unmappedRecords > 0) {
+    note.style.display = '';
+    note.textContent = p.unmappedRecords + ' of these records were entered against periods that are not in the loaded file, so they are excluded from the comparison below.';
+  } else {
+    note.style.display = 'none';
+  }
+  var box = document.getElementById('recordsList');
+  box.innerHTML = recs.map(function (r, i) {
+    var prov = r.prov && r.prov.cmp_label ? ' · recorded for ' + esc(r.prov.cmp_label) + (r.prov.base_label ? ' vs ' + esc(r.prov.base_label) : '') : '';
+    return '<div class="added-item"><span class="dot"></span><span><b>' + esc(r.item) + '</b> · ' + esc(r.product) +
+      ' · ' + esc(r.vendor) + ' · ₹' + inr(parseFloat(r.purchase)) + prov + '</span>' +
+      '<button class="del" data-i="' + i + '" type="button">Remove</button></div>';
+  }).join('');
+  Array.prototype.forEach.call(box.querySelectorAll('.del'), function (b) {
+    b.addEventListener('click', function () {
+      api('api/records/' + b.getAttribute('data-i'), { method: 'DELETE' })
+        .then(function (r) { return r.json(); }).then(loadAnalysis);
+    });
+  });
+}
 
 /* ---------- account & history panels (account mode only) ---------- */
 function fmtTs(ms) {
   if (!ms) return '';
   return new Date(ms).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
-function toggleCard(id, btn) {
+function toggleCard(id) {
   var el = document.getElementById(id);
   var show = el.style.display === 'none';
   el.style.display = show ? '' : 'none';
@@ -511,11 +678,3 @@ fetch('api/ping', { cache: 'no-store' }).then(function (r) { return r.ok ? r.jso
     fetchAnalysis();
   }
 }).catch(function () {});
-Array.prototype.forEach.call(document.querySelectorAll('.fchip'), function (chip) {
-  chip.addEventListener('click', function () {
-    document.querySelector('.fchip.active').classList.remove('active');
-    chip.classList.add('active');
-    state.filter = chip.getAttribute('data-filter');
-    renderGrid();
-  });
-});
