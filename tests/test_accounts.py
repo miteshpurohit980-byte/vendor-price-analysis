@@ -441,6 +441,108 @@ def redesign_suite(db_url, label):
 
 
 
+def _make_rich_wb():
+    """3 periods, 3 vendors, 14 items so tables/charts have real content."""
+    import io, random
+    from openpyxl import Workbook
+    random.seed(7)
+    wb = Workbook(); ws = wb.active; ws.title = 'Input'
+    for _ in range(5):
+        ws.append([None] * 11)
+    hdr = [None] * 11
+    hdr[2] = 'Period 1: 01-01-2024 to 31-12-2024'
+    hdr[5] = 'Period 2: 01-01-2025 to 31-12-2025'
+    hdr[8] = 'Period 3 : 01-08-2026 to 31-08-2026'
+    ws.append(hdr)
+    n = 78000001
+    for vi, vname in enumerate(['ALPHA INDUSTRIAL SUPPLIES PVT LTD', 'BETA FASTENERS', 'GAMMA POLYMERS AND GASKETS']):
+        ws.append(['Vendor account : 0000000%d' % (vi + 1), 'Name : ' + vname] + [None] * 9)
+        ws.append(['Item number', 'Product name', 'Quantity', 'Unit', 'Purchase',
+                   'Quantity', 'Unit', 'Purchase', 'Quantity', 'Unit', 'Purchase'])
+        for k in range(5):
+            base = random.uniform(40, 900)
+            q = [random.randint(5, 400) for _ in range(3)]
+            p = [base, base * random.uniform(0.9, 1.25), base * random.uniform(0.85, 1.4)]
+            ws.append(['%d' % n, 'PRODUCT %d STAINLESS STEEL FITTING %s' % (n % 100, 'XL' * (k % 3 + 1)),
+                       q[0], 'Pcs', round(q[0] * p[0], 2), q[1], 'Pcs', round(q[1] * p[1], 2), q[2], 'Pcs', round(q[2] * p[2], 2)])
+            n += 1
+        ws.append(['Total'] + [None] * 10)
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
+    return buf
+
+
+def export_suite(db_url, label, outdir=None):
+    print('--- per-output exports + PDF (%s) ---' % label)
+    import io as _io
+    from openpyxl import load_workbook
+    appmod, admin = make_client(db_url)
+    login(admin, 'admin', 'admin123')
+    H = auth_headers(admin)
+    for path in ('/api/export/top-items.xlsx', '/api/export/top-vendors.xlsx', '/api/export/report.pdf',
+                 '/api/export/purchases.xlsx'):
+        pass
+    r = admin.post('/api/upload', data={'file': (_make_rich_wb(), 'rich.xlsx')},
+                   content_type='multipart/form-data', headers=H)
+    check('%s: rich upload' % label, r.status_code == 200, r.get_json())
+    admin.put('/api/selection', json={'years': ['p1', 'p2', 'p3'], 'anchor': 'p1'}, headers=H)
+    pay = admin.get('/api/analysis').get_json()
+    check('%s: rich compare view' % label, pay['view'] == 'compare' and pay['cmpYears'] == ['p2', 'p3'])
+
+    r = admin.get('/api/export/top-items.xlsx')
+    wb = load_workbook(_io.BytesIO(r.data))
+    ws = wb.active
+    check('%s: top-items xlsx downloads, 15 rows + header' % label,
+          r.status_code == 200 and ws.max_row == 16 and 'Top20_Products' in r.headers.get('Content-Disposition', ''),
+          (r.status_code, ws.max_row))
+    latest = pay['latest']
+    top = sorted(pay['rows'], key=lambda x: -abs(x['years'][latest]['impact'] or 0))[0]
+    check('%s: top-items first row matches dashboard ordering and value' % label,
+          ws.cell(row=2, column=1).value == top['item'] and
+          abs(ws.cell(row=2, column=7).value - top['years'][latest]['impact']) < 0.01,
+          (ws.cell(row=2, column=1).value, top['item']))
+    check('%s: top-items headers use year labels' % label,
+          [c.value for c in ws[1]][4:] == ['2025 impact (Rs)', '2025 %', '2026 impact (Rs)', '2026 %'], [c.value for c in ws[1]])
+    r = admin.get('/api/export/top-vendors.xlsx')
+    ws = load_workbook(_io.BytesIO(r.data)).active
+    check('%s: top-vendors xlsx has 3 vendors with purchases per year' % label,
+          r.status_code == 200 and ws.max_row == 4 and ws.cell(row=1, column=2).value == '2024 (anchor) purchases (Rs)',
+          [c.value for c in ws[1]])
+    r = admin.get('/api/export/report.pdf')
+    check('%s: PDF downloads and is a real PDF' % label,
+          r.status_code == 200 and r.data[:5] == b'%PDF-' and r.headers['Content-Type'].startswith('application/pdf'), r.status_code)
+    pdf_compare = r.data
+    check('%s: compare view has no single-view exports' % label,
+          admin.get('/api/export/purchases.xlsx').status_code == 400)
+    check('%s: unknown export 404' % label, admin.get('/api/export/nope.xlsx').status_code == 404)
+
+    admin.put('/api/selection', json={'years': ['p2']}, headers=H)
+    r = admin.get('/api/export/purchases.xlsx')
+    ws = load_workbook(_io.BytesIO(r.data)).active
+    check('%s: single purchases xlsx' % label, r.status_code == 200 and ws.max_row == 16, (r.status_code, ws.max_row))
+    r = admin.get('/api/export/vendor-totals.xlsx')
+    ws = load_workbook(_io.BytesIO(r.data)).active
+    check('%s: single vendor totals xlsx' % label, r.status_code == 200 and ws.max_row == 4)
+    check('%s: single view rejects compare-only export' % label,
+          admin.get('/api/export/top-items.xlsx').status_code == 400)
+    r = admin.get('/api/export/report.pdf')
+    check('%s: single-view PDF' % label, r.status_code == 200 and r.data[:5] == b'%PDF-')
+    pdf_single = r.data
+
+    # isolation: another user has no data -> exports refuse, never leak admin's
+    admin.post('/api/admin/users', json={'username': 'ex_member', 'password': 'secret12', 'role': 'member'}, headers=H)
+    appmod2, member = make_client(db_url)
+    check('%s: member login' % label, login(member, 'ex_member', 'secret12').status_code == 200)
+    check('%s: member with no data gets 400 on PDF and xlsx' % label,
+          member.get('/api/export/report.pdf').status_code == 400 and
+          member.get('/api/export/top-items.xlsx').status_code == 400)
+    anon = appmod2.app.test_client()
+    check('%s: exports need login' % label,
+          anon.get('/api/export/report.pdf').status_code == 401 and anon.get('/api/export/top-items.xlsx').status_code == 401)
+    if outdir:
+        open(outdir + '/report_compare.pdf', 'wb').write(pdf_compare)
+        open(outdir + '/report_single.pdf', 'wb').write(pdf_single)
+
+
 def label_suite():
     import transform
     check('label: full-year range labels as bare year',
@@ -485,6 +587,7 @@ def main():
     account_suite_a('sqlite:///%s/test.db' % tmp, 'sqlite')
     account_suite_b('sqlite:///%s/test.db' % tmp, 'sqlite')
     redesign_suite('sqlite:///%s/test.db' % tmp, 'sqlite')
+    export_suite('sqlite:///%s/export.db' % tmp, 'sqlite', os.environ.get('EXPORT_OUT'))
     print()
     print('PASSED: %d  FAILED: %d' % (len(PASSED), len(FAILED)))
     if FAILED:

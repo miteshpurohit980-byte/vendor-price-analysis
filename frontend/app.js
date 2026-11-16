@@ -103,6 +103,73 @@ document.getElementById('fileInput').addEventListener('change', function (e) {
 document.getElementById('downloadBtn').addEventListener('click', function () {
   window.location = 'api/download';
 });
+document.getElementById('pdfBtn').addEventListener('click', function () {
+  window.location = 'api/export/report.pdf';
+});
+/* per-card downloads: tables -> Excel (server), charts -> PNG (drawn from the on-screen SVG) */
+var PNG_COLORS = { 'var(--bad)': '#b91c1c', 'var(--good)': '#15803d' };
+function downloadChartPng(btn) {
+  var host = document.getElementById(btn.getAttribute('data-png'));
+  var svg = host && host.querySelector('svg');
+  if (!svg) { alert('Nothing to download yet.'); return; }
+  var legendEl = document.getElementById(btn.getAttribute('data-legend'));
+  var W = parseInt(svg.getAttribute('width'), 10), H = parseInt(svg.getAttribute('height'), 10);
+  var src = new XMLSerializer().serializeToString(svg)
+    .replace(/var\(--(bad|good)\)/g, function (m) { return PNG_COLORS[m]; });
+  if (src.indexOf('xmlns=') < 0) src = src.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+  src = src.replace('<svg', '<svg font-family="Arial, Helvetica, sans-serif"');
+  var legend = [];
+  if (legendEl) Array.prototype.forEach.call(legendEl.children, function (sp) {
+    var sw = sp.querySelector('.sw');
+    var col = sw ? sw.style.background : '#999';
+    legend.push({ color: PNG_COLORS[col] || col, text: sp.textContent });
+  });
+  var p = state.payload;
+  var sub = document.getElementById('periodLine').textContent;
+  var partials = (p.periods || []).filter(function (q) { return q.partial && q.range && p.selection.years.indexOf(q.id) >= 0; })
+    .map(function (q) { return q.label + ' covers ' + q.range + ' only'; }).join(' · ');
+  var S = 2, pad = 24, top = 78;
+  var img = new Image();
+  img.onload = function () {
+    var cw = Math.max(W, 640) + pad * 2, ch = top + H + 44 + (partials ? 16 : 0);
+    var cv = document.createElement('canvas');
+    cv.width = cw * S; cv.height = ch * S;
+    var c = cv.getContext('2d');
+    c.scale(S, S);
+    c.fillStyle = '#ffffff'; c.fillRect(0, 0, cw, ch);
+    c.fillStyle = '#0f172a'; c.font = 'bold 17px Arial, Helvetica, sans-serif';
+    c.fillText(btn.getAttribute('data-title'), pad, 30);
+    c.fillStyle = '#64748b'; c.font = '12px Arial, Helvetica, sans-serif';
+    c.fillText(sub, pad, 48);
+    var x = pad;
+    legend.forEach(function (l) {
+      c.fillStyle = l.color; c.fillRect(x, 60, 10, 10);
+      c.fillStyle = '#334155'; c.font = '11px Arial, Helvetica, sans-serif';
+      c.fillText(l.text, x + 15, 69);
+      x += 15 + c.measureText(l.text).width + 16;
+    });
+    c.drawImage(img, pad, top, W, H);
+    c.fillStyle = '#64748b'; c.font = '11px Arial, Helvetica, sans-serif';
+    c.fillText('Red bar above the line = extra cost vs anchor prices; green below = savings. Values in INR.', pad, top + H + 20);
+    if (partials) c.fillText(partials, pad, top + H + 36);
+    cv.toBlob(function (blob) {
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = btn.getAttribute('data-name') + '.png';
+      document.body.appendChild(a); a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+    }, 'image/png');
+  };
+  img.onerror = function () { alert('Could not create the image.'); };
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(src);
+}
+Array.prototype.forEach.call(document.querySelectorAll('.dlbtn'), function (b) {
+  b.addEventListener('click', function () {
+    if (b.getAttribute('data-png')) downloadChartPng(b);
+    else if (b.getAttribute('data-xlsx')) window.location = 'api/export/' + b.getAttribute('data-xlsx') + '.xlsx';
+    else if (b.getAttribute('data-url')) window.location = b.getAttribute('data-url');
+  });
+});
 
 /* ---------- selection: count -> periods (LIFO) -> anchor -> compare ---------- */
 function toggleYear(pid) {
@@ -219,6 +286,7 @@ function renderAll() {
   document.getElementById('singleView').style.display = view === 'single' ? '' : 'none';
   document.getElementById('calcCard').style.display = hasFile ? '' : 'none';
   document.getElementById('downloadBtn').disabled = view === 'setup';
+  document.getElementById('pdfBtn').disabled = view === 'setup';
   renderSelection();
   renderRecords();
   renderPeriodLine();

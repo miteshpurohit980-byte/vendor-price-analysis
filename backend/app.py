@@ -31,6 +31,7 @@ from urllib.parse import urlparse
 from flask import Flask, jsonify, request, send_file, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import reports
 from transform import (aggregate, build_multi_xlsx, build_single_xlsx,
                        build_xlsx, compute_multi, compute_rows, compute_stats,
                        flat_to_pdata, multi_to_flat_rows, parse_input_aoa,
@@ -559,6 +560,74 @@ def download():
     return send_file(tmp, as_attachment=True,
                      download_name='Purchase_Price_Analysis_%s_vs_%s.xlsx' % (names, anchor_label.replace(' ', '_')),
                      mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+# ---------- per-output downloads and the clean PDF report ----------
+
+def _safe(label):
+    return ''.join(ch if ch.isalnum() else '_' for ch in label).strip('_') or 'export'
+
+
+def _export_context(kinds):
+    """Auth + current payload, only for the views that make `kinds` exportable."""
+    denied = require_auth()
+    if denied:
+        return None, None, denied
+    user = current_user()
+    p = analysis_payload(user)
+    if p['view'] not in kinds:
+        return user, p, (jsonify({'error': 'nothing to export for the current selection'}), 400)
+    if p['view'] != 'setup' and not p.get('rows'):
+        return user, p, (jsonify({'error': 'nothing to export yet'}), 400)
+    return user, p, None
+
+
+def _send_bytes(buf, name, mime):
+    buf.seek(0)
+    return send_file(buf, as_attachment=True, download_name=name, mimetype=mime)
+
+
+_XLSX_EXPORTS = {
+    'top-items': ('compare', reports.build_top_items_xlsx, 'Top20_Products'),
+    'top-vendors': ('compare', reports.build_top_vendors_xlsx, 'Top20_Vendors'),
+    'purchases': ('single', reports.build_single_purchases_xlsx, 'Purchases'),
+    'vendor-totals': ('single', reports.build_single_vendors_xlsx, 'Vendor_Totals'),
+}
+
+
+@app.route('/api/export/<kind>.xlsx')
+def export_table(kind):
+    spec = _XLSX_EXPORTS.get(kind)
+    if not spec:
+        return jsonify({'error': 'unknown export'}), 404
+    user, p, err = _export_context((spec[0],))
+    if err:
+        return err
+    buf = io.BytesIO()
+    spec[1](p, buf)
+    plabel = {q['id']: q['label'] for q in p['periods']}
+    if spec[0] == 'compare':
+        tag = '%s_vs_%s' % ('_'.join(_safe(plabel[x]) for x in p['cmpYears']), _safe(plabel[p['selection']['anchor']]))
+    else:
+        tag = _safe(plabel[p['selection']['years'][0]])
+    log_history(user, 'export', '%s table' % kind)
+    return _send_bytes(buf, '%s_%s.xlsx' % (spec[2], tag), reports.XLSX_MIME)
+
+
+@app.route('/api/export/report.pdf')
+def export_pdf():
+    user, p, err = _export_context(('compare', 'single'))
+    if err:
+        return err
+    buf = io.BytesIO()
+    reports.build_pdf(p, buf)
+    plabel = {q['id']: q['label'] for q in p['periods']}
+    if p['view'] == 'compare':
+        tag = '%s_vs_%s' % ('_'.join(_safe(plabel[x]) for x in p['cmpYears']), _safe(plabel[p['selection']['anchor']]))
+    else:
+        tag = _safe(plabel[p['selection']['years'][0]])
+    log_history(user, 'export', 'PDF report')
+    return _send_bytes(buf, 'Purchase_Price_Analysis_%s.pdf' % tag, 'application/pdf')
 
 
 # ---------- account mode only: history, snapshots, account & admin ----------

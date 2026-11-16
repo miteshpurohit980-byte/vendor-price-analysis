@@ -89,6 +89,12 @@
   .kpi .value.pos { color: var(--good); }
   .kpi .note { font-size: 12px; color: var(--muted); margin-top: 4px; }
 
+  .cardhead { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .cardhead h2 { margin-bottom: 0; }
+  .dlbtn { border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 8px;
+           padding: 4px 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .dlbtn:hover { border-color: var(--accent); color: var(--accent); }
+  .dlbtn:disabled { opacity: .5; cursor: default; }
   .takeaways li { margin: 0 0 10px 18px; }
   .takeaways strong { font-weight: 700; }
 
@@ -177,6 +183,7 @@
       <label class="btn" for="fileInput" style="display:inline-block">Load new input file</label>
       <input id="fileInput" type="file" accept=".xlsx,.xls" style="display:none">
       <button class="btn" id="downloadBtn">Download Excel</button>
+      <button class="btn" id="pdfBtn">Download PDF</button>
       <button class="btn" id="historyBtn" style="display:none">History</button>
       <button class="btn" id="accountBtn" style="display:none">Account</button>
       <button class="btn" id="logoutBtn">Log out</button>
@@ -276,35 +283,35 @@
       </section>
 
       <section class="card">
-        <h2>Item price impact vs anchor</h2>
+        <div class="cardhead"><h2>Item price impact vs anchor</h2><button class="dlbtn" data-png="itemChart" data-name="Item_price_impact" data-title="Item price impact vs anchor" data-legend="itemChartLegend" type="button">Download PNG</button></div>
         <div class="legend" id="itemChartLegend"></div>
         <div class="chart-wrap" id="itemChart"></div>
         <p class="chart-note">Top items by rupee impact. Red bar above the line = extra cost vs anchor prices; green below = savings. One bar per selected comparison period.</p>
       </section>
 
       <section class="card">
-        <h2>Vendor price impact vs anchor</h2>
+        <div class="cardhead"><h2>Vendor price impact vs anchor</h2><button class="dlbtn" data-png="vendorChart" data-name="Vendor_price_impact" data-title="Vendor price impact vs anchor" data-legend="vendorChartLegend" type="button">Download PNG</button></div>
         <div class="legend" id="vendorChartLegend"></div>
         <div class="chart-wrap" id="vendorChart"></div>
         <p class="chart-note">Top vendors by rupee impact. Red bar above the line = extra cost vs anchor prices; green below = savings. One bar per selected comparison period.</p>
       </section>
 
       <section class="card">
-        <h2>Top 20 products by price impact</h2>
+        <div class="cardhead"><h2>Top 20 products by price impact</h2><button class="dlbtn" data-xlsx="top-items" type="button">Download Excel</button></div>
         <div class="table-scroll" style="max-height:none;border:none">
           <table id="topItemsTable"><thead></thead><tbody></tbody></table>
         </div>
       </section>
 
       <section class="card">
-        <h2>Top 20 vendors by price impact</h2>
+        <div class="cardhead"><h2>Top 20 vendors by price impact</h2><button class="dlbtn" data-xlsx="top-vendors" type="button">Download Excel</button></div>
         <div class="table-scroll" style="max-height:none;border:none">
           <table id="topVendorsTable"><thead></thead><tbody></tbody></table>
         </div>
       </section>
 
       <section class="card">
-        <h2>Item detail</h2>
+        <div class="cardhead"><h2>Item detail</h2><button class="dlbtn" data-url="api/download" type="button">Download Excel</button></div>
         <div class="grid-controls">
           <input type="search" id="searchBox" placeholder="Search item number, product or vendor...">
           <button class="chip fchip active" data-filter="all">All</button>
@@ -325,7 +332,7 @@
     <div id="singleView" style="display:none">
       <section class="kpis" id="singleKpis"></section>
       <section class="card">
-        <h2 id="singleTitle">Purchases</h2>
+        <div class="cardhead"><h2 id="singleTitle">Purchases</h2><button class="dlbtn" data-xlsx="purchases" type="button">Download Excel</button></div>
         <div class="table-scroll">
           <table id="singleTable">
             <thead><tr>
@@ -337,7 +344,7 @@
         </div>
       </section>
       <section class="card">
-        <h2>Vendor totals</h2>
+        <div class="cardhead"><h2>Vendor totals</h2><button class="dlbtn" data-xlsx="vendor-totals" type="button">Download Excel</button></div>
         <div class="table-scroll" style="max-height:none;border:none">
           <table id="singleVendorTable">
             <thead><tr><th>Vendor</th><th class="num">Items</th><th class="num">Spend (₹)</th></tr></thead>
