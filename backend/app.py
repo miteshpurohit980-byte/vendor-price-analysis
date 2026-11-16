@@ -590,6 +590,7 @@ def _send_bytes(buf, name, mime):
 _XLSX_EXPORTS = {
     'top-items': ('compare', reports.build_top_items_xlsx, 'Top20_Products'),
     'top-vendors': ('compare', reports.build_top_vendors_xlsx, 'Top20_Vendors'),
+    'detail': ('compare', None, 'Item_detail'),
     'purchases': ('single', reports.build_single_purchases_xlsx, 'Purchases'),
     'vendor-totals': ('single', reports.build_single_vendors_xlsx, 'Vendor_Totals'),
 }
@@ -604,7 +605,10 @@ def export_table(kind):
     if err:
         return err
     buf = io.BytesIO()
-    spec[1](p, buf)
+    if kind == 'detail':
+        reports.build_detail_xlsx(p, buf, request.args.get('filter', 'all'), request.args.get('q', ''))
+    else:
+        spec[1](p, buf)
     plabel = {q['id']: q['label'] for q in p['periods']}
     if spec[0] == 'compare':
         tag = '%s_vs_%s' % ('_'.join(_safe(plabel[x]) for x in p['cmpYears']), _safe(plabel[p['selection']['anchor']]))

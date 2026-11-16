@@ -441,7 +441,7 @@ def redesign_suite(db_url, label):
 
 
 
-def _make_rich_wb():
+def _make_rich_wb(nvend=3, nitems=5, long_names=False):
     """3 periods, 3 vendors, 14 items so tables/charts have real content."""
     import io, random
     from openpyxl import Workbook
@@ -455,15 +455,18 @@ def _make_rich_wb():
     hdr[8] = 'Period 3 : 01-08-2026 to 31-08-2026'
     ws.append(hdr)
     n = 78000001
-    for vi, vname in enumerate(['ALPHA INDUSTRIAL SUPPLIES PVT LTD', 'BETA FASTENERS', 'GAMMA POLYMERS AND GASKETS']):
+    names = ['ALPHA INDUSTRIAL SUPPLIES PVT LTD', 'BETA FASTENERS', 'GAMMA POLYMERS AND GASKETS']
+    if nvend > 3:
+        names = ['HI-TECH ENGINEERING AUTOMOTIVE COMPANY %d' % i if i % 2 else 'ANANDMAYEE FORGINGS PRIVATE LIMITED UNIT %d' % i for i in range(nvend)]
+    for vi, vname in enumerate(names):
         ws.append(['Vendor account : 0000000%d' % (vi + 1), 'Name : ' + vname] + [None] * 9)
         ws.append(['Item number', 'Product name', 'Quantity', 'Unit', 'Purchase',
                    'Quantity', 'Unit', 'Purchase', 'Quantity', 'Unit', 'Purchase'])
-        for k in range(5):
+        for k in range(nitems):
             base = random.uniform(40, 900)
             q = [random.randint(5, 400) for _ in range(3)]
             p = [base, base * random.uniform(0.9, 1.25), base * random.uniform(0.85, 1.4)]
-            ws.append(['%d' % n, 'PRODUCT %d STAINLESS STEEL FITTING %s' % (n % 100, 'XL' * (k % 3 + 1)),
+            ws.append(['%d' % n, ('PRODUCT %d STAINLESS STEEL FITTING %s' % (n % 100, 'XL' * (k % 3 + 1))) if not long_names else ('CNC TOOLS- SOLID CARBIDE ENDMILL %d MM - (UJDE1400A6AS KCM15) MAKE-KENNAMETAL NON-ASBESTOS AF-159 ARAMID FIBRE SHEET' % (n % 40)),
                        q[0], 'Pcs', round(q[0] * p[0], 2), q[1], 'Pcs', round(q[1] * p[1], 2), q[2], 'Pcs', round(q[2] * p[2], 2)])
             n += 1
         ws.append(['Total'] + [None] * 10)
@@ -515,6 +518,25 @@ def export_suite(db_url, label, outdir=None):
           admin.get('/api/export/purchases.xlsx').status_code == 400)
     check('%s: unknown export 404' % label, admin.get('/api/export/nope.xlsx').status_code == 404)
 
+    r = admin.get('/api/export/detail.xlsx')
+    ws = load_workbook(_io.BytesIO(r.data)).active
+    check('%s: detail xlsx has all 15 rows + header, grid columns' % label,
+          r.status_code == 200 and ws.max_row == 16 and ws.cell(row=1, column=7).value == '2025 qty', (r.status_code, ws.max_row))
+    r = admin.get('/api/export/detail.xlsx?filter=up&q=beta')
+    ws = load_workbook(_io.BytesIO(r.data)).active
+    exp = [x for x in pay['rows'] if 'beta' in (x['item'] + x['product'] + x['vendor']).lower() and (x['years'][pay['latest']]['impact'] or 0) > 0]
+    check('%s: detail xlsx honours the card filter and search' % label, ws.max_row == len(exp) + 1 and len(exp) > 0, (ws.max_row, len(exp)))
+    # large + long-name fixture for PDF pagination
+    big = _make_rich_wb(nvend=30, nitems=6, long_names=True)
+    admin.post('/api/upload', data={'file': (big, 'big.xlsx')}, content_type='multipart/form-data', headers=H)
+    admin.put('/api/selection', json={'years': ['p1', 'p2', 'p3'], 'anchor': 'p1'}, headers=H)
+    bp = admin.get('/api/analysis').get_json()
+    check('%s: big fixture has 180 rows' % label, len(bp['rows']) == 180, len(bp['rows']))
+    r = admin.get('/api/export/report.pdf')
+    check('%s: big PDF builds' % label, r.status_code == 200 and r.data[:5] == b'%PDF-')
+    pdf_big = r.data
+    admin.post('/api/upload', data={'file': (_make_rich_wb(), 'rich.xlsx')}, content_type='multipart/form-data', headers=H)
+    admin.put('/api/selection', json={'years': ['p1', 'p2', 'p3'], 'anchor': 'p1'}, headers=H)
     admin.put('/api/selection', json={'years': ['p2']}, headers=H)
     r = admin.get('/api/export/purchases.xlsx')
     ws = load_workbook(_io.BytesIO(r.data)).active
@@ -541,6 +563,7 @@ def export_suite(db_url, label, outdir=None):
     if outdir:
         open(outdir + '/report_compare.pdf', 'wb').write(pdf_compare)
         open(outdir + '/report_single.pdf', 'wb').write(pdf_single)
+        open(outdir + '/report_big.pdf', 'wb').write(pdf_big)
 
 
 def label_suite():

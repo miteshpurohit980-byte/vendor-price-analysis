@@ -166,6 +166,7 @@ function downloadChartPng(btn) {
 Array.prototype.forEach.call(document.querySelectorAll('.dlbtn'), function (b) {
   b.addEventListener('click', function () {
     if (b.getAttribute('data-png')) downloadChartPng(b);
+    else if (b.getAttribute('data-xlsx') === 'detail') window.location = 'api/export/detail.xlsx?filter=' + encodeURIComponent(state.filter) + '&q=' + encodeURIComponent(state.search);
     else if (b.getAttribute('data-xlsx')) window.location = 'api/export/' + b.getAttribute('data-xlsx') + '.xlsx';
     else if (b.getAttribute('data-url')) window.location = b.getAttribute('data-url');
   });

@@ -205,6 +205,68 @@ def build_top_vendors_xlsx(p, path):
             money=money, pctcols=pcts)
 
 
+def detail_rows(p, flt='all', q=''):
+    """Rows the Item detail card shows for a filter chip + search text
+    (same rules as the on-screen grid)."""
+    latest = p.get('latest')
+    q = (q or '').strip().lower()
+    out = []
+    for r in p.get('rows') or []:
+        ly = r['years'].get(latest)
+        imp = ly.get('impact') if ly else None
+        if flt == 'up' and not (ly and imp is not None and imp > 0):
+            continue
+        if flt == 'down' and not (ly and imp is not None and imp < 0):
+            continue
+        if flt == 'flagged' and not (ly and ly.get('flag')):
+            continue
+        if q and q not in ('%s %s %s' % (r['item'], r['product'], r['vendor'])).lower():
+            continue
+        out.append(r)
+    return out
+
+
+def _note(y):
+    if y.get('flag') == 'unit_changed':
+        return 'Unit changed'
+    if y.get('flag') or y.get('impact') is None:
+        return 'No anchor price'
+    return 'Price up' if y['impact'] > 0 else ('Price down' if y['impact'] < 0 else 'No change')
+
+
+def build_detail_xlsx(p, path, flt='all', q=''):
+    pl = _plabels(p)
+    years = p.get('cmpYears') or []
+    anchor = pl.get(p['selection']['anchor'], 'anchor')
+    rows = detail_rows(p, flt, q)
+    wb, ws = _new_sheet('Item detail')
+    head = ['Vendor Account', 'Vendor Name', 'Item number', 'Product name', '%s price (Rs)' % anchor, 'Unit']
+    money, pcts, qty = [5], [], []
+    for pid in years:
+        head += ['%s qty' % pl[pid], '%s price (Rs)' % pl[pid], 'Impact (Rs)', '%', 'Note']
+        n = len(head)
+        qty.append(n - 4)
+        money += [n - 3, n - 2]
+        pcts.append(n - 1)
+    ws.append(head)
+    for r in rows:
+        line = [r['account'], r['vendor'], r['item'], r['product'], r['anchor_price'], r['anchor_unit'] or '']
+        for pid in years:
+            y = r['years'].get(pid)
+            if not y or not (y.get('qty') or 0) > 0:
+                line += [None, None, None, None, '']
+            else:
+                line += [y['qty'], y['price'], y.get('impact'), y.get('pct'), _note(y)]
+        ws.append(line)
+    from transform import QTY_FMT
+    _finish(wb, ws, path, [14, 38, 14, 48, 16, 8] + [12, 16, 16, 10, 16] * len(years), len(head), len(rows),
+            money=money, pctcols=pcts, wrap=(4,))
+    for rr in range(2, len(rows) + 2):
+        for c in qty:
+            ws.cell(row=rr, column=c).number_format = QTY_FMT
+    wb.save(path)
+
+
 def build_single_purchases_xlsx(p, path):
     pl = _plabels(p)
     label = pl.get(p['selection']['years'][0], 'Purchases')
@@ -258,7 +320,8 @@ def _bar_chart(groups, years_labels, width, height=210):
     def Y(v):
         return y0 + (v / span) * plot_h
     grid = colors.HexColor('#e2e8f0')
-    for tv in sorted({hi, hi / 2, 0, lo / 2, lo}):
+    tvs = [t for t in sorted({hi, hi / 2, 0, lo / 2, lo}) if t == 0 or abs(t) >= 0.07 * span]
+    for tv in tvs:
         d.add(Line(padL, Y(tv), width - padR, Y(tv), strokeColor=grid, strokeWidth=0.5))
         d.add(String(padL - 4, Y(tv) - 3, inr_short(tv).replace('Rs ', ''), fontName='Helvetica', fontSize=6.5,
                      textAnchor='end', fillColor=colors.HexColor('#64748b')))
@@ -280,16 +343,17 @@ def _bar_chart(groups, years_labels, width, height=210):
                        strokeColor=yc, strokeWidth=0.8))
             cap = min(3, h)
             d.add(Rect(x, (bot + h - cap) if v >= 0 else bot, bw - 1.5, cap, fillColor=yc, strokeColor=None))
+        maxc = max(10, min(22, int(slot / 4.4)))
         words, lines = str(name).split(), ['']
         for w in words:
-            if len((lines[-1] + ' ' + w).strip()) > 18 and len(lines) < 2:
+            if len((lines[-1] + ' ' + w).strip()) > maxc and len(lines) < 2:
                 lines.append(w)
             else:
                 lines[-1] = (lines[-1] + ' ' + w).strip()
-        if len(lines) > 1 and len(lines[1]) > 18:
-            lines[1] = lines[1][:17] + '...'
-        if len(lines[0]) > 20:
-            lines[0] = lines[0][:19] + '...'
+        if len(lines) > 1 and len(lines[1]) > maxc:
+            lines[1] = lines[1][:maxc - 3] + '...'
+        if len(lines[0]) > maxc:
+            lines[0] = lines[0][:maxc - 3] + '...'
         for li, t in enumerate(lines[:2]):
             d.add(String(gx, padB - 12 - li * 8, t, fontName='Helvetica', fontSize=6, textAnchor='middle',
                          fillColor=colors.HexColor('#334155')))
@@ -319,7 +383,7 @@ def build_pdf(p, path):
     ink = colors.HexColor('#0f172a')
     muted = colors.HexColor('#64748b')
     H1 = ParagraphStyle('h1', parent=ss['Title'], fontName='Helvetica-Bold', fontSize=18, alignment=0, textColor=ink, spaceAfter=2)
-    H2 = ParagraphStyle('h2', parent=ss['Heading2'], fontName='Helvetica-Bold', fontSize=11.5, textColor=ink, spaceBefore=10, spaceAfter=5)
+    H2 = ParagraphStyle('h2', parent=ss['Heading2'], fontName='Helvetica-Bold', fontSize=11.5, textColor=ink, spaceBefore=10, spaceAfter=5, keepWithNext=1)
     BODY = ParagraphStyle('b', parent=ss['BodyText'], fontName='Helvetica', fontSize=8.5, leading=11.5, textColor=ink)
     SMALL = ParagraphStyle('s', parent=BODY, fontSize=7.5, leading=10, textColor=muted)
     CELL = ParagraphStyle('c', parent=BODY, fontSize=7, leading=8.6)
