@@ -335,7 +335,7 @@ function drawGroupedBars(elId, legendId, groups) {
     }).join('');
 
   var availW = (el.parentElement && el.parentElement.clientWidth ? el.parentElement.clientWidth : 560) - 4;
-  var W = Math.max(availW, groups.length * (years.length * 24 + 60)), H = 300, padT = 26, padB = 46, padL = 74, padR = 10;
+  var W = Math.max(availW, groups.length * (years.length * 24 + 60)), H = 312, padT = 26, padB = 60, padL = 74, padR = 10;
   var lo = 0, hi = 0;
   groups.forEach(function (g) { g.vals.forEach(function (v) { if (v != null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }); });
   if (hi <= 0) hi = 1; if (lo >= 0) lo = 0;
@@ -363,14 +363,21 @@ function drawGroupedBars(elId, legendId, groups) {
       var yc = YEAR_COLORS[yi % YEAR_COLORS.length];
       s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + (bw - 2) + '" height="' + Math.max(hgt, 1).toFixed(1) +
         '" fill="' + color + '" stroke="' + yc + '" stroke-width="1.5">' +
-        '<title>' + esc(g.name) + ' · ' + esc(plabel(years[yi])) + ': ' + (v > 0 ? '+' : '') + inrShort(v) + '</title></rect>';
+        '<title>' + esc(g.tip || g.name) + ' · ' + esc(plabel(years[yi])) + ': ' + (v > 0 ? '+' : '') + inrShort(v) + '</title></rect>';
       var capH = Math.min(4, Math.max(hgt, 1));
       var capY = v >= 0 ? y : y + hgt - capH;
       s += '<rect x="' + x.toFixed(1) + '" y="' + capY.toFixed(1) + '" width="' + (bw - 2) + '" height="' + capH.toFixed(1) + '" fill="' + yc + '"/>';
     });
-    s += '<text x="' + gx + '" y="' + (H - padB + 16) + '" text-anchor="middle" font-size="10" fill="#334155">' +
-      esc(g.name.length > 14 ? g.name.slice(0, 13) + '…' : g.name) + '</text>';
-    s += '<text x="' + gx + '" y="' + (H - padB + 30) + '" text-anchor="middle" font-size="9" fill="#94a3b8">' + esc(g.sub || '') + '</text>';
+    var words = String(g.name).split(/\s+/), lines = [''], li = 0;
+    words.forEach(function (wd) {
+      var cur = lines[li];
+      if ((cur + ' ' + wd).trim().length > 16 && li < 1) { li++; lines[li] = wd; }
+      else lines[li] = (cur ? cur + ' ' : '') + wd;
+    });
+    if (lines[1] && lines[1].length > 16) lines[1] = lines[1].slice(0, 15) + '…';
+    s += '<text x="' + gx + '" y="' + (H - padB + 16) + '" text-anchor="middle" font-size="10" fill="#334155">' + esc(lines[0]) + '</text>';
+    if (lines[1]) s += '<text x="' + gx + '" y="' + (H - padB + 28) + '" text-anchor="middle" font-size="10" fill="#334155">' + esc(lines[1]) + '</text>';
+    s += '<text x="' + gx + '" y="' + (H - padB + 44) + '" text-anchor="middle" font-size="9" fill="#94a3b8">' + esc(g.sub || '') + '</text>';
   });
   s += '</svg>';
   el.innerHTML = s;
@@ -380,7 +387,7 @@ function renderCharts(rows) {
   var p = state.payload, years = p.cmpYears || [];
   function maxAbs(vals) { return Math.max.apply(null, vals.map(function (v) { return Math.abs(v == null ? 0 : v); })); }
   var items = rows.map(function (r) {
-    return { name: r.item, sub: r.vendor, vals: years.map(function (pid) { var y = r.years[pid]; return y && y.impact != null ? y.impact : null; }) };
+    return { name: r.product || r.item, sub: r.vendor, tip: (r.product || r.item) + ' (' + r.item + ')', vals: years.map(function (pid) { var y = r.years[pid]; return y && y.impact != null ? y.impact : null; }) };
   }).filter(function (g) { return maxAbs(g.vals) > 0; });
   items.sort(function (a, b) { return maxAbs(b.vals) - maxAbs(a.vals); });
   drawGroupedBars('itemChart', 'itemChartLegend', items.slice(0, 10));
