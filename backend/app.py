@@ -96,14 +96,15 @@ def current_user():
     uid = session.get('uid')
     if not uid:
         return None
-    user = store.get_user(store.db(), uid)
-    # Re-read per request: disabling or a password change (pw_version bump)
-    # revokes live sessions immediately.
-    if not user or user.disabled or user.pw_version != session.get('pwv'):
-        session.clear()
-        return None
-    return {'id': user.id, 'username': user.username, 'role': user.role,
-            'legacy': False}
+    with store.session_scope() as s:
+        user = store.get_user(s, uid)
+        # Re-read per request: disabling or a password change (pw_version bump)
+        # revokes live sessions immediately.
+        if not user or user.disabled or user.pw_version != session.get('pwv'):
+            session.clear()
+            return None
+        return {'id': user.id, 'username': user.username, 'role': user.role,
+                'legacy': False}
 
 
 def require_auth():
@@ -242,15 +243,19 @@ def login():
     if _throttled(username):
         return jsonify({'error': 'too many attempts - try again shortly'}), 429
     if ACCOUNT_MODE:
-        u = store.get_user_by_name(store.db(), username)
-        ok = u and not u.disabled and check_password_hash(u.password_hash, password)
+        with store.session_scope() as s:
+            u = store.get_user_by_name(s, username)
+            ok = u and not u.disabled and check_password_hash(u.password_hash, password)
+            uid, pwv = (u.id, u.pw_version) if ok else (None, None)
         if ok:
             session.clear()
-            session['uid'] = u.id
-            session['pwv'] = u.pw_version
+            session['uid'] = uid
+            session['pwv'] = pwv
             session['csrf'] = secrets.token_hex(16)
             _note_login_ok(username)
             return jsonify({'ok': True})
+        _note_login_fail(username)
+        return jsonify({'error': 'invalid credentials'}), 401
     else:
         ok = username == APP_USER and password == APP_PASS
         if ok:
@@ -404,14 +409,14 @@ def restore_snapshot(snap_id):
     snap = store.get_snapshot(user['id'], snap_id)
     if not snap:
         return jsonify({'error': 'snapshot not found'}), 404
-    data = snap.data or {}
+    data = snap['data'] or {}
     save_dataset(user, {'source': data.get('source'), 'period1': PERIOD1,
                         'period2': PERIOD2, 'items': data.get('items', [])})
     # Restore the manual records captured with the snapshot (legacy records included).
     store.clear_records(user['id'])
     for rec in data.get('records', []):
         store.add_record(user['id'], rec)
-    log_history(user, 'snapshot-restore', snap.label or '')
+    log_history(user, 'snapshot-restore', snap['label'] or '')
     return jsonify(analysis_payload(user))
 
 
@@ -426,14 +431,14 @@ def change_password():
     new = str(body.get('new', ''))
     if len(new) < 6:
         return jsonify({'error': 'new password must be at least 6 characters'}), 400
-    s = store.db()
-    u = store.get_user(s, user['id'])
-    if not check_password_hash(u.password_hash, current):
-        return jsonify({'error': 'current password is wrong'}), 403
-    u.password_hash = generate_password_hash(new)
-    u.pw_version += 1  # revokes every OTHER session of this user
-    s.commit()
-    session['pwv'] = u.pw_version  # this session stays signed in
+    with store.session_scope() as s:
+        u = store.get_user(s, user['id'])
+        if not check_password_hash(u.password_hash, current):
+            return jsonify({'error': 'current password is wrong'}), 403
+        u.password_hash = generate_password_hash(new)
+        u.pw_version += 1  # revokes every OTHER session of this user
+        s.flush()
+        session['pwv'] = u.pw_version  # this session stays signed in
     log_history(user, 'password-change', '')
     return jsonify({'ok': True})
 
@@ -453,8 +458,9 @@ def admin_users():
     if denied:
         return denied
     from sqlalchemy import select
-    users = store.db().execute(select(store.User).order_by(store.User.id)).scalars().all()
-    return jsonify({'users': [_user_json(u) for u in users]})
+    with store.session_scope() as s:
+        users = s.execute(select(store.User).order_by(store.User.id)).scalars().all()
+        return jsonify({'users': [_user_json(u) for u in users]})
 
 
 @app.route('/api/admin/users', methods=['POST'])
@@ -472,19 +478,19 @@ def admin_create_user():
     role = 'admin' if body.get('role') == 'admin' else 'member'
     if not username or len(password) < 6:
         return jsonify({'error': 'username required and password at least 6 characters'}), 400
-    s = store.db()
-    if store.get_user_by_name(s, username):
-        return jsonify({'error': 'username already exists'}), 409
-    u = store.User(username=username, password_hash=generate_password_hash(password),
-                   role=role, pw_version=1, created_at=int(time.time() * 1000))
-    s.add(u)
-    s.commit()
+    with store.session_scope() as s:
+        if store.get_user_by_name(s, username):
+            return jsonify({'error': 'username already exists'}), 409
+        u = store.User(username=username, password_hash=generate_password_hash(password),
+                       role=role, pw_version=1, created_at=int(time.time() * 1000))
+        s.add(u)
+        s.flush()
+        uj = _user_json(u)
     log_history(user, 'user-create', username)
-    return jsonify({'ok': True, 'user': _user_json(u)})
+    return jsonify({'ok': True, 'user': uj})
 
 
-def _admin_target(user, uid):
-    s = store.db()
+def _admin_target(s, user, uid):
     target = store.get_user(s, uid)
     if not target:
         return None, (jsonify({'error': 'user not found'}), 404)
@@ -502,12 +508,13 @@ def admin_disable_user(uid):
     denied = require_admin(user)
     if denied:
         return denied
-    target, err = _admin_target(user, uid)
-    if err:
-        return err
-    target.disabled = True  # live sessions of this user are revoked on next request
-    store.db().commit()
-    log_history(user, 'user-disable', target.username)
+    with store.session_scope() as s:
+        target, err = _admin_target(s, user, uid)
+        if err:
+            return err
+        target.disabled = True  # live sessions of this user are revoked on next request
+        uname = target.username
+    log_history(user, 'user-disable', uname)
     return jsonify({'ok': True})
 
 
@@ -520,12 +527,13 @@ def admin_enable_user(uid):
     denied = require_admin(user)
     if denied:
         return denied
-    target, err = _admin_target(user, uid)
-    if err:
-        return err
-    target.disabled = False
-    store.db().commit()
-    log_history(user, 'user-enable', target.username)
+    with store.session_scope() as s:
+        target, err = _admin_target(s, user, uid)
+        if err:
+            return err
+        target.disabled = False
+        uname = target.username
+    log_history(user, 'user-enable', uname)
     return jsonify({'ok': True})
 
 
@@ -538,17 +546,18 @@ def admin_reset_password(uid):
     denied = require_admin(user)
     if denied:
         return denied
-    target, err = _admin_target(user, uid)
-    if err:
-        return err
     body = request.get_json(silent=True) or {}
     new = str(body.get('password', ''))
     if len(new) < 6:
         return jsonify({'error': 'password must be at least 6 characters'}), 400
-    target.password_hash = generate_password_hash(new)
-    target.pw_version += 1  # revokes that user's live sessions
-    store.db().commit()
-    log_history(user, 'user-reset-password', target.username)
+    with store.session_scope() as s:
+        target, err = _admin_target(s, user, uid)
+        if err:
+            return err
+        target.password_hash = generate_password_hash(new)
+        target.pw_version += 1  # revokes that user's live sessions
+        uname = target.username
+    log_history(user, 'user-reset-password', uname)
     return jsonify({'ok': True})
 
 

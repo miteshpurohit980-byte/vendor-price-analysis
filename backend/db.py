@@ -87,6 +87,19 @@ _engine = None
 _Session = None
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def session_scope():
+    s = db()
+    try:
+        yield s
+        s.commit()
+    finally:
+        s.close()
+
+
 def init_db(url=None):
     """Create the engine/session factory and all tables. Idempotent."""
     global _engine, _Session
@@ -116,125 +129,123 @@ def bootstrap_admin(username, password_hash):
 
     Never resets or overwrites an existing user: a populated table returns None.
     """
-    s = db()
-    if s.execute(select(func.count(User.id))).scalar() > 0:
-        return None
-    admin = User(username=username, password_hash=password_hash, role='admin',
-                 pw_version=1, created_at=_now_ms())
-    s.add(admin)
-    s.commit()
-    return admin
+    with session_scope() as s:
+        if s.execute(select(func.count(User.id))).scalar() > 0:
+            return None
+        admin = User(username=username, password_hash=password_hash, role='admin',
+                     pw_version=1, created_at=_now_ms())
+        s.add(admin)
+        s.flush()
+        return admin
 
 
 # ---- per-user dataset ----
 
 def load_dataset(uid):
-    s = db()
-    row = s.get(Dataset, uid)
-    if not row or row.data is None:
-        return None
-    ds = dict(row.data)
-    if row.source:
-        ds['source'] = row.source
-    return ds
+    with session_scope() as s:
+        row = s.get(Dataset, uid)
+        if not row or row.data is None:
+            return None
+        ds = dict(row.data)
+        if row.source:
+            ds['source'] = row.source
+        return ds
 
 
 def save_dataset(uid, ds):
-    s = db()
-    row = s.get(Dataset, uid)
-    data = {k: v for k, v in ds.items() if k != 'source'}
-    if row:
-        row.data = data
-        row.source = ds.get('source')
-        row.updated_at = _now_ms()
-    else:
-        row = Dataset(user_id=uid, data=data, source=ds.get('source'),
-                      updated_at=_now_ms())
-        s.add(row)
-    s.commit()
+    with session_scope() as s:
+        row = s.get(Dataset, uid)
+        data = {k: v for k, v in ds.items() if k != 'source'}
+        if row:
+            row.data = data
+            row.source = ds.get('source')
+            row.updated_at = _now_ms()
+        else:
+            row = Dataset(user_id=uid, data=data, source=ds.get('source'),
+                          updated_at=_now_ms())
+            s.add(row)
 
 
 # ---- per-user manual records (ordered by id so delete-by-index is stable) ----
 
 def load_records(uid):
-    s = db()
-    rows = s.execute(select(Record).where(Record.user_id == uid)
-                     .order_by(Record.id)).scalars().all()
-    return [dict(r.data) for r in rows]
+    with session_scope() as s:
+        rows = s.execute(select(Record).where(Record.user_id == uid)
+                         .order_by(Record.id)).scalars().all()
+        return [dict(r.data) for r in rows]
 
 
 def add_record(uid, rec):
-    s = db()
-    s.add(Record(user_id=uid, data=dict(rec), created_at=_now_ms()))
-    s.commit()
+    with session_scope() as s:
+        s.add(Record(user_id=uid, data=dict(rec), created_at=_now_ms()))
 
 
 def delete_record(uid, index):
-    s = db()
-    rows = s.execute(select(Record).where(Record.user_id == uid)
-                     .order_by(Record.id)).scalars().all()
-    if 0 <= index < len(rows):
-        s.delete(rows[index])
-        s.commit()
-        return True
-    return False
+    with session_scope() as s:
+        rows = s.execute(select(Record).where(Record.user_id == uid)
+                         .order_by(Record.id)).scalars().all()
+        if 0 <= index < len(rows):
+            s.delete(rows[index])
+            return True
+        return False
 
 
 def clear_records(uid):
-    s = db()
-    s.execute(delete(Record).where(Record.user_id == uid))
-    s.commit()
+    with session_scope() as s:
+        s.execute(delete(Record).where(Record.user_id == uid))
 
 
 # ---- snapshots (uploaded file sessions; capped) ----
 
 def add_snapshot(uid, label, data):
-    s = db()
-    snap = Snapshot(user_id=uid, label=label, data=data, created_at=_now_ms())
-    s.add(snap)
-    s.flush()
-    extra = s.execute(
-        select(Snapshot).where(Snapshot.user_id == uid)
-        .order_by(Snapshot.created_at.desc(), Snapshot.id.desc())
-        .offset(MAX_SNAPSHOTS)).scalars().all()
-    for old in extra:
-        s.delete(old)
-    s.commit()
-    return snap.id
+    with session_scope() as s:
+        snap = Snapshot(user_id=uid, label=label, data=data, created_at=_now_ms())
+        s.add(snap)
+        s.flush()
+        extra = s.execute(
+            select(Snapshot).where(Snapshot.user_id == uid)
+            .order_by(Snapshot.created_at.desc(), Snapshot.id.desc())
+            .offset(MAX_SNAPSHOTS)).scalars().all()
+        for old in extra:
+            s.delete(old)
+        s.flush()
+        return snap.id
 
 
 def list_snapshots(uid):
-    s = db()
-    rows = s.execute(select(Snapshot).where(Snapshot.user_id == uid)
-                     .order_by(Snapshot.created_at.desc(), Snapshot.id.desc())).scalars().all()
-    return [{'id': r.id, 'label': r.label, 'created_at': r.created_at} for r in rows]
+    with session_scope() as s:
+        rows = s.execute(select(Snapshot).where(Snapshot.user_id == uid)
+                         .order_by(Snapshot.created_at.desc(), Snapshot.id.desc())).scalars().all()
+        return [{'id': r.id, 'label': r.label, 'created_at': r.created_at} for r in rows]
 
 
 def get_snapshot(uid, snap_id):
-    s = db()
-    rows = s.execute(select(Snapshot).where(Snapshot.user_id == uid,
-                                            Snapshot.id == snap_id)).scalars().all()
-    return rows[0] if rows else None
+    with session_scope() as s:
+        rows = s.execute(select(Snapshot).where(Snapshot.user_id == uid,
+                                                Snapshot.id == snap_id)).scalars().all()
+        if not rows:
+            return None
+        r = rows[0]
+        return {'id': r.id, 'label': r.label, 'data': r.data, 'created_at': r.created_at}
 
 
 # ---- history (capped) ----
 
 def add_history(uid, action, detail=''):
-    s = db()
-    s.add(HistoryEntry(user_id=uid, action=action, detail=(detail or '')[:500],
-                       ts=_now_ms()))
-    s.flush()
-    extra = s.execute(
-        select(HistoryEntry).where(HistoryEntry.user_id == uid)
-        .order_by(HistoryEntry.ts.desc(), HistoryEntry.id.desc())
-        .offset(MAX_HISTORY)).scalars().all()
-    for old in extra:
-        s.delete(old)
-    s.commit()
+    with session_scope() as s:
+        s.add(HistoryEntry(user_id=uid, action=action, detail=(detail or '')[:500],
+                           ts=_now_ms()))
+        s.flush()
+        extra = s.execute(
+            select(HistoryEntry).where(HistoryEntry.user_id == uid)
+            .order_by(HistoryEntry.ts.desc(), HistoryEntry.id.desc())
+            .offset(MAX_HISTORY)).scalars().all()
+        for old in extra:
+            s.delete(old)
 
 
 def list_history(uid):
-    s = db()
-    rows = s.execute(select(HistoryEntry).where(HistoryEntry.user_id == uid)
-                     .order_by(HistoryEntry.ts.desc(), HistoryEntry.id.desc())).scalars().all()
-    return [{'action': r.action, 'detail': r.detail, 'ts': r.ts} for r in rows]
+    with session_scope() as s:
+        rows = s.execute(select(HistoryEntry).where(HistoryEntry.user_id == uid)
+                         .order_by(HistoryEntry.ts.desc(), HistoryEntry.id.desc())).scalars().all()
+        return [{'action': r.action, 'detail': r.detail, 'ts': r.ts} for r in rows]
