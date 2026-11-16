@@ -279,7 +279,7 @@ def account_suite_b2(db_url, label):
 
 
 def _make_3period_wb():
-    """3 periods: 2024, 2025, Aug 2026; WIDGET prices 100 -> 110 -> 120."""
+    """3 periods: 2024, 2025, 2026 (Aug only); WIDGET prices 100 -> 110 -> 120."""
     import io
     from openpyxl import Workbook
     wb = Workbook(); ws = wb.active; ws.title = 'Input'
@@ -307,9 +307,11 @@ def redesign_suite(db_url, label):
                    content_type='multipart/form-data', headers=auth_headers(admin))
     check('%s: 3-period upload works' % label, r.status_code == 200, r.get_json())
     payload = admin.get('/api/analysis').get_json()
-    check('%s: 3 periods detected with labels+ranges' % label,
-          [p['label'] for p in payload['periods']] == ['2024', '2025', 'Aug 2026'] and
-          all(p['range'] for p in payload['periods']), payload.get('periods'))
+    check('%s: 3 periods detected with year labels+ranges+partial flags' % label,
+          [p['label'] for p in payload['periods']] == ['2024', '2025', '2026'] and
+          all(p['range'] for p in payload['periods']) and
+          [p.get('partial') for p in payload['periods']] == [False, False, True],
+          payload.get('periods'))
 
     # anchor on the LATEST selected year: comparisons are the earlier years,
     # latest headline is the latest comparison year, never a self-comparison
@@ -333,8 +335,8 @@ def redesign_suite(db_url, label):
     from openpyxl import load_workbook
     wb = load_workbook(_io.BytesIO(r.data))
     check('%s: export has one sheet per comparison, anchor labeled' % label,
-          wb.sheetnames == ['2024 vs Aug 2026', '2025 vs Aug 2026'], wb.sheetnames)
-    ws = wb['2025 vs Aug 2026']
+          wb.sheetnames == ['2024 vs 2026', '2025 vs 2026'], wb.sheetnames)
+    ws = wb['2025 vs 2026']
     check('%s: export sheet holds anchor+comparison prices' % label,
           abs(ws.cell(row=2, column=9).value - 120.0) < 0.01 and
           abs(ws.cell(row=2, column=8).value - 110.0) < 0.01,
@@ -426,7 +428,45 @@ def redesign_suite(db_url, label):
 
 
 
+def label_suite():
+    import transform
+    check('label: full-year range labels as bare year',
+          transform.period_label('01-01-2025 to 31-12-2025') == '2025')
+    check('label: partial range also labels as bare year (user choice)',
+          transform.period_label('01-08-2026 to 31-08-2026') == '2026')
+    check('label: cross-year range labels as end year',
+          transform.period_label('01-04-2025 to 31-03-2026') == '2026')
+    check('label: full year is not partial',
+          transform.period_is_partial('01-01-2025 to 31-12-2025') is False)
+    check('label: one-month range is partial',
+          transform.period_is_partial('01-08-2026 to 31-08-2026') is True)
+    check('label: cross-year range is partial',
+          transform.period_is_partial('01-04-2025 to 31-03-2026') is True)
+    aoa = [[None] * 10 for _ in range(5)]
+    hdr = [None] * 11
+    hdr[2] = 'Period 1: 01-08-2026 to 31-08-2026'
+    hdr[5] = 'Period 2: 01-09-2026 to 30-09-2026'
+    aoa.append(hdr)
+    aoa.append(['Vendor account : 00000001', 'Name : T'] + [None] * 9)
+    periods = transform.detect_periods(aoa)
+    check('label: same-year periods stay separate with month labels, never merged',
+          [p['label'] for p in periods] == ['Aug 2026', 'Sep 2026'] and
+          [p['id'] for p in periods] == ['p1', 'p2'] and
+          all(p['partial'] for p in periods), periods)
+    aoa2 = [[None] * 10 for _ in range(5)]
+    hdr2 = [None] * 11
+    hdr2[2] = 'Period 1: 01-01-2025 to 31-12-2025'
+    hdr2[5] = 'Period 2 : 01-08-2026 to 31-08-2026'
+    aoa2.append(hdr2)
+    aoa2.append(['Vendor account : 00000001', 'Name : T'] + [None] * 9)
+    periods2 = transform.detect_periods(aoa2)
+    check('label: real workbook shape gives plain distinct years',
+          [p['label'] for p in periods2] == ['2025', '2026'] and
+          [p['partial'] for p in periods2] == [False, True], periods2)
+
+
 def main():
+    label_suite()
     legacy_suite()
     tmp = tempfile.mkdtemp()
     account_suite_a('sqlite:///%s/test.db' % tmp, 'sqlite')

@@ -392,20 +392,55 @@ import re as _re
 _PERIOD_RE = _re.compile(r'Period\s*(\d+)\s*:\s*(.+)', _re.IGNORECASE)
 
 
+_MONTHS = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug',
+          'Sep', 'Oct', 'Nov', 'Dec']
+
+
 def period_label(rng):
-    """Short label from a date range: the year of the end date, with the month
-    when the range covers less than a full year (e.g. 'Aug 2026')."""
+    """Year-only label from a date range: the year of the end date ('2026').
+    The user asked for plain year labels; when two periods land in the same
+    year, dedupe_period_labels widens just those labels so they stay safely
+    distinguished - never merged."""
+    m = _re.findall(r'(\d{2})-(\d{2})-(\d{4})', rng or '')
+    if m:
+        return m[-1][2]
+    return rng.strip() or 'Period'
+
+
+def _month_year_label(rng):
+    """'Aug 2026' style label, used only to disambiguate same-year periods."""
     m = _re.findall(r'(\d{2})-(\d{2})-(\d{4})', rng or '')
     if len(m) >= 2:
         (d1, m1, y1), (d2, m2, y2) = m[0], m[-1]
-        if y1 == y2 and (d1, m1, d2, m2) == ('01', '01', '31', '12'):
-            return y2
-        months = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug',
-                  'Sep', 'Oct', 'Nov', 'Dec']
         if y1 == y2 and m1 == m2:
-            return '%s %s' % (months[int(m2)], y2)
-        return '%s %s - %s %s' % (months[int(m1)], y1, months[int(m2)], y2)
+            return '%s %s' % (_MONTHS[int(m2)], y2)
+        return '%s %s - %s %s' % (_MONTHS[int(m1)], y1, _MONTHS[int(m2)], y2)
     return rng.strip() or 'Period'
+
+
+def period_is_partial(rng):
+    """True when the range covers less than its full calendar year, so the UI
+    can note the exact dates instead of implying a full year."""
+    m = _re.findall(r'(\d{2})-(\d{2})-(\d{4})', rng or '')
+    if len(m) >= 2:
+        (d1, m1, y1), (d2, m2, y2) = m[0], m[-1]
+        return not (y1 == y2 and (d1, m1, d2, m2) == ('01', '01', '31', '12'))
+    return bool((rng or '').strip())
+
+
+def dedupe_period_labels(periods):
+    """Keep year labels unique: when two periods share a year, widen only the
+    colliding labels to month-year ('Aug 2026'), then to the full range if
+    still identical. Periods are never merged or aggregated across."""
+    labels = [p['label'] for p in periods]
+    for p in periods:
+        if labels.count(p['label']) > 1 and p.get('range'):
+            p['label'] = _month_year_label(p['range'])
+    labels = [p['label'] for p in periods]
+    for p in periods:
+        if labels.count(p['label']) > 1 and p.get('range'):
+            p['label'] = p['range']
+    return periods
 
 
 def detect_periods(aoa):
@@ -422,11 +457,13 @@ def detect_periods(aoa):
                 continue
             m = _PERIOD_RE.search(cell)
             if m:
+                rng = m.group(2).strip()
                 periods.append({'id': 'p%s' % m.group(1), 'n': int(m.group(1)),
-                                'label': period_label(m.group(2).strip()),
-                                'range': m.group(2).strip(), 'col': ci})
+                                'label': period_label(rng),
+                                'range': rng, 'partial': period_is_partial(rng),
+                                'col': ci})
     periods.sort(key=lambda p: p['col'])
-    return periods
+    return dedupe_period_labels(periods)
 
 
 def detect_column_groups(aoa):
@@ -462,15 +499,15 @@ def parse_workbook(aoa):
         groups = [(2, 3, 4), (5, 8, 9)]  # legacy reference layout fallback
     if not periods:
         periods = [{'id': 'p1', 'n': 1, 'label': '2025',
-                    'range': '01-01-2025 to 31-12-2025', 'col': 2},
-                   {'id': 'p2', 'n': 2, 'label': 'Aug 2026',
-                    'range': '01-08-2026 to 31-08-2026', 'col': 5}][:len(groups)]
+                    'range': '01-01-2025 to 31-12-2025', 'partial': False, 'col': 2},
+                   {'id': 'p2', 'n': 2, 'label': '2026',
+                    'range': '01-08-2026 to 31-08-2026', 'partial': True, 'col': 5}][:len(groups)]
     n = min(len(periods), len(groups))
     if len(groups) > len(periods):
         for i in range(len(periods), len(groups)):
             periods.append({'id': 'p%d' % (i + 1), 'n': i + 1,
                             'label': 'Period %d' % (i + 1), 'range': '',
-                            'col': groups[i][0]})
+                            'partial': False, 'col': groups[i][0]})
         n = len(groups)
     periods = periods[:n]
     groups = groups[:n]
@@ -509,8 +546,8 @@ def flat_to_pdata(ds):
         return ds.get('periods') or [], items
     p1 = ds.get('period1') or '2025'
     p2 = ds.get('period2') or 'Aug 2026'
-    periods = [{'id': 'p1', 'n': 1, 'label': p1, 'range': '', 'col': 2},
-               {'id': 'p2', 'n': 2, 'label': p2, 'range': '', 'col': 5}]
+    periods = [{'id': 'p1', 'n': 1, 'label': p1, 'range': '', 'partial': False, 'col': 2},
+               {'id': 'p2', 'n': 2, 'label': p2, 'range': '', 'partial': False, 'col': 5}]
     out = []
     for it in items:
         out.append({'account': it.get('account'), 'vendor': it.get('vendor'),

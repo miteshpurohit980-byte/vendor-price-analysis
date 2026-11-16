@@ -144,7 +144,7 @@ function renderSelection() {
       (sel ? '<span class="yord">' + (idx + 1) + '</span>' : '') +
       '<span class="yl">' + esc(per.label) + '</span>' +
       (state.anchor === per.id ? ' <span style="font-size:11px;font-weight:700">· anchor</span>' : '') +
-      '<div class="yr">' + esc(per.range || '') + '</div></button>';
+      '</button>';
   }).join('');
   Array.prototype.forEach.call(document.querySelectorAll('#yearChips .ychip'), function (b) {
     b.addEventListener('click', function () { toggleYear(b.getAttribute('data-pid')); });
@@ -240,9 +240,10 @@ function renderPeriodLine() {
 
 function renderSourceNote() {
   var p = state.payload;
-  var ranges = (p.periods || []).map(function (q) { return q.label + ' (' + q.range + ')'; }).join(' · ');
+  var partials = (p.periods || []).filter(function (q) { return q.partial && q.range; })
+    .map(function (q) { return q.label + ' covers ' + q.range + ' only'; }).join(' · ');
   document.getElementById('sourceNote').textContent =
-    (p.source ? 'Source: ' + p.source + ' · ' : '') + (ranges ? 'Periods: ' + ranges + ' · ' : '') + 'Values in INR.';
+    (p.source ? 'Source: ' + p.source + ' · ' : '') + (partials ? partials + ' · ' : '') + 'Values in INR.';
 }
 
 /* ---------- compare view ---------- */
@@ -275,7 +276,7 @@ function renderCompare() {
     var per = (p.periods || []).filter(function (q) { return q.id === pid; })[0];
     return '<div class="kpi"' + (isA ? ' style="border:2px solid var(--accent)"' : '') + '><div class="label">' +
       esc(plabel(pid)) + (isA ? ' (anchor)' : '') + ' purchases</div><div class="value">' + inrShort(sby[pid] || 0) +
-      '</div><div class="note">' + esc(per && per.range ? per.range : '') + '</div></div>';
+      '</div><div class="note">' + esc(per && per.partial && per.range ? per.range + ' only' : '') + '</div></div>';
   }).join('');
 
   var cov = h.coverage != null ? Math.round(h.coverage * 100) : null;

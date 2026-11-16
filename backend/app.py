@@ -328,7 +328,8 @@ def analysis_payload(user):
     vendors = {pid: vendor_aggregate(rows, pid) for pid in cmp_ids}
     return {
         'source': ds['source'] if ds else None,
-        'periods': [{'id': p['id'], 'label': p['label'], 'range': p['range']} for p in periods],
+        'periods': [{'id': p['id'], 'label': p['label'], 'range': p['range'],
+                     'partial': bool(p.get('partial'))} for p in periods],
         'selection': {'years': years, 'anchor': anchor},
         'view': ('setup' if not years else ('single' if not cmp_ids else 'compare')),
         'cmpYears': cmp_ids,
