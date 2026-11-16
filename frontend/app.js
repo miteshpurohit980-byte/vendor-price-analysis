@@ -1,7 +1,19 @@
 /* ---------------- vendor price analysis - fullstack frontend ----------------
    Presentation only. The Flask backend owns login, validation, Excel parsing,
    all calculations and the Excel export (see backend/app.py + transform.py). */
-var state = { rows: [], stats: null, filter: 'all', search: '', sortCol: -1, sortDir: 1, sourceName: '', vcrit: 'spend', records: [] };
+var state = { rows: [], stats: null, filter: 'all', search: '', sortCol: -1, sortDir: 1, sourceName: '', vcrit: 'spend', records: [], mode: 'legacy', username: '', role: '', csrf: '' };
+
+/* Every mutation goes through api(): the server requires the custom-header
+   marker on all writes and the session-bound CSRF token on authed writes. */
+function api(url, opts) {
+  opts = opts || {};
+  var headers = opts.headers || {};
+  headers['X-Requested-With'] = 'XMLHttpRequest';
+  if (state.csrf) headers['X-CSRF-Token'] = state.csrf;
+  if (opts.body && !(opts.body instanceof FormData) && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  opts.headers = headers;
+  return fetch(url, opts);
+}
 
 var GRID_COLS = [
   { key: 'account', label: 'Vendor Account' },
@@ -40,7 +52,7 @@ document.getElementById('loginForm').addEventListener('submit', function (e) {
   e.preventDefault();
   var u = document.getElementById('username').value.trim();
   var p = document.getElementById('password').value;
-  fetch('api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+  fetch('api/login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
     body: JSON.stringify({ username: u, password: p }) })
     .then(function (r) {
       if (r.ok) location.reload();
@@ -105,7 +117,7 @@ document.getElementById('addForm').addEventListener('submit', function (e) {
     purchase: document.getElementById('afPurchase').value,
     price1: document.getElementById('afPrice1').value
   };
-  fetch('api/records', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  api('api/records', { method: 'POST', body: JSON.stringify(body) })
     .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
     .then(function (res) {
       if (!res.ok) { alert(res.j.error || 'Could not add that record.'); return; }
@@ -127,12 +139,12 @@ function renderAddedList() {
   }).join('') + '<button class="btn" id="clearAdded" type="button" style="margin-top:4px">Clear all added records</button>';
   Array.prototype.forEach.call(box.querySelectorAll('.del'), function (b) {
     b.addEventListener('click', function () {
-      fetch('api/records/' + b.getAttribute('data-i'), { method: 'DELETE' })
+      api('api/records/' + b.getAttribute('data-i'), { method: 'DELETE' })
         .then(function (r) { return r.json(); }).then(loadAnalysis);
     });
   });
   document.getElementById('clearAdded').addEventListener('click', function () {
-    fetch('api/records', { method: 'DELETE' })
+    api('api/records', { method: 'DELETE' })
       .then(function (r) { return r.json(); }).then(loadAnalysis);
   });
 }
@@ -143,7 +155,7 @@ document.getElementById('fileInput').addEventListener('change', function (e) {
   if (!f) return;
   var fd = new FormData();
   fd.append('file', f);
-  fetch('api/upload', { method: 'POST', body: fd })
+  api('api/upload', { method: 'POST', body: fd })
     .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
     .then(function (res) {
       if (!res.ok) { alert(res.j.error || 'Could not read that file.'); return; }
@@ -358,10 +370,144 @@ document.getElementById('searchBox').addEventListener('input', function (e) {
 });
 
 
+/* ---------- account & history panels (account mode only) ---------- */
+function fmtTs(ms) {
+  if (!ms) return '';
+  return new Date(ms).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+function toggleCard(id, btn) {
+  var el = document.getElementById(id);
+  var show = el.style.display === 'none';
+  el.style.display = show ? '' : 'none';
+  if (show) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (show && id === 'historyCard') loadHistory();
+  if (show && id === 'accountCard') loadUsers();
+}
+function loadHistory() {
+  api('api/history').then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
+    if (!j) return;
+    var snaps = j.snapshots || [];
+    document.getElementById('snapshotList').innerHTML = snaps.length ? snaps.map(function (s) {
+      return '<div class="added-item"><span class="dot"></span><span><b>' + esc(s.label || 'file session') + '</b> · ' + fmtTs(s.created_at) + '</span>' +
+        '<button class="del restore" data-id="' + s.id + '" type="button">Restore</button></div>';
+    }).join('') : '<p class="panelnote">No saved file sessions yet - upload a workbook and it appears here.</p>';
+    Array.prototype.forEach.call(document.querySelectorAll('.restore'), function (b) {
+      b.addEventListener('click', function () {
+        if (!confirm('Restore this file session? It replaces the currently loaded workbook and manual records in your account.')) return;
+        api('api/snapshots/' + b.getAttribute('data-id') + '/restore', { method: 'POST' })
+          .then(function (r) { return r.json().then(function (jj) { return { ok: r.ok, j: jj }; }); })
+          .then(function (res) {
+            if (!res.ok) { alert(res.j.error || 'Could not restore that session.'); return; }
+            loadAnalysis(res.j); loadHistory();
+          });
+      });
+    });
+    var entries = j.entries || [];
+    document.getElementById('historyList').innerHTML = entries.length ? entries.map(function (h) {
+      return '<div class="added-item"><span class="dot"></span><span><b>' + esc(h.action) + '</b>' +
+        (h.detail ? ' · ' + esc(h.detail) : '') + ' · ' + fmtTs(h.ts) + '</span></div>';
+    }).join('') : '<p class="panelnote">No activity yet.</p>';
+  });
+}
+document.getElementById('pwForm').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var note = document.getElementById('pwNote');
+  note.textContent = '';
+  api('api/account/password', { method: 'POST', body: JSON.stringify({
+    current: document.getElementById('pwCurrent').value,
+    new: document.getElementById('pwNew').value }) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) { note.textContent = res.j.error || 'Could not change the password.'; return; }
+      note.textContent = 'Password changed. Other sessions on this account were signed out.';
+      e.target.reset();
+    });
+});
+function loadUsers() {
+  if (state.role !== 'admin') return;
+  api('api/admin/users').then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
+    if (!j) return;
+    document.getElementById('usersBody').innerHTML = (j.users || []).map(function (u) {
+      var self = u.username === state.username;
+      return '<tr><td>' + esc(u.username) + (self ? ' (you)' : '') + '</td><td>' + esc(u.role) + '</td>' +
+        '<td>' + (u.disabled ? 'disabled' : 'active') + '</td><td>' +
+        (self ? '' : '<button class="del toggle-dis" data-id="' + u.id + '" data-dis="' + (u.disabled ? 0 : 1) + '" type="button">' + (u.disabled ? 'Enable' : 'Disable') + '</button> ' +
+        '<button class="del reset-pw" data-id="' + u.id + '" data-name="' + esc(u.username) + '" type="button">Reset password</button>') +
+        '</td></tr>';
+    }).join('');
+    Array.prototype.forEach.call(document.querySelectorAll('.toggle-dis'), function (b) {
+      b.addEventListener('click', function () {
+        var dis = b.getAttribute('data-dis') === '1';
+        if (dis && !confirm('Disable this user? Their sessions are signed out immediately and they cannot sign in again until enabled.')) return;
+        api('api/admin/users/' + b.getAttribute('data-id') + '/' + (dis ? 'disable' : 'enable'), { method: 'POST' })
+          .then(function () { loadUsers(); });
+      });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('.reset-pw'), function (b) {
+      b.addEventListener('click', function () {
+        var pw = prompt('New password for ' + b.getAttribute('data-name') + ' (6+ characters). Their sessions will be signed out.');
+        if (!pw) return;
+        api('api/admin/users/' + b.getAttribute('data-id') + '/reset-password', { method: 'POST', body: JSON.stringify({ password: pw }) })
+          .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+          .then(function (res) { if (!res.ok) alert(res.j.error || 'Could not reset the password.'); });
+      });
+    });
+  });
+}
+document.getElementById('newUserForm').addEventListener('submit', function (e) {
+  e.preventDefault();
+  var note = document.getElementById('nuNote');
+  note.textContent = '';
+  api('api/admin/users', { method: 'POST', body: JSON.stringify({
+    username: document.getElementById('nuUsername').value.trim(),
+    password: document.getElementById('nuPassword').value,
+    role: document.getElementById('nuRole').value }) })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) { note.textContent = res.j.error || 'Could not create the user.'; return; }
+      note.textContent = 'User "' + res.j.user.username + '" created. Share the password with them directly.';
+      e.target.reset();
+      loadUsers();
+    });
+});
+document.getElementById('accountBtn').addEventListener('click', function () { toggleCard('accountCard'); });
+document.getElementById('historyBtn').addEventListener('click', function () { toggleCard('historyCard'); });
+document.getElementById('legacyImportBtn').addEventListener('click', function () {
+  if (!confirm('Import the earlier server data into your admin account? This replaces the workbook and manual records currently in your account.')) return;
+  api('api/legacy/import', { method: 'POST' })
+    .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+    .then(function (res) {
+      if (!res.ok) { alert(res.j.error || 'Import failed.'); return; }
+      document.getElementById('legacyBanner').style.display = 'none';
+      loadAnalysis(res.j);
+    });
+});
+document.getElementById('legacyDismissBtn').addEventListener('click', function () {
+  document.getElementById('legacyBanner').style.display = 'none';
+});
+
 /* ---------- boot ---------- */
 fetch('api/ping', { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).then(function (j) {
   if (j && j.authed) {
+    state.mode = j.mode || 'legacy';
+    state.username = j.username || '';
+    state.role = j.role || '';
+    state.csrf = j.csrf || '';
     showApp();
+    var who = document.getElementById('whoami');
+    who.textContent = 'Signed in as ' + state.username + (state.role ? ' (' + state.role + ')' : '');
+    who.style.display = '';
+    if (state.mode === 'accounts') {
+      document.getElementById('accountBtn').style.display = '';
+      document.getElementById('historyBtn').style.display = '';
+      document.getElementById('accountSub').textContent = 'Signed in as ' + state.username + '. Changing your password signs out other sessions on this account.';
+      if (state.role === 'admin') {
+        document.getElementById('adminArea').style.display = '';
+        api('api/legacy/status').then(function (r) { return r.ok ? r.json() : null; }).then(function (s) {
+          if (s && s.available) document.getElementById('legacyBanner').style.display = '';
+        });
+      }
+    }
     fetchAnalysis();
   }
 }).catch(function () {});

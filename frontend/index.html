@@ -151,14 +151,59 @@
       <p id="periodLine">August 2026 purchases compared with FY 2025 prices</p>
     </div>
     <div class="actions">
+      <span id="whoami" class="whoami" style="display:none"></span>
       <label class="btn" for="fileInput" style="display:inline-block">Load new input file</label>
       <input id="fileInput" type="file" accept=".xlsx,.xls" style="display:none">
       <button class="btn" id="downloadBtn">Download Excel</button>
+      <button class="btn" id="historyBtn" style="display:none">History</button>
+      <button class="btn" id="accountBtn" style="display:none">Account</button>
       <button class="btn" id="logoutBtn">Log out</button>
     </div>
   </div>
 
   <div class="wrap">
+    <section class="card banner" id="legacyBanner" style="display:none">
+      <h2>Earlier server data found</h2>
+      <p>This server still holds the workbook and manual records from before accounts existed. Import them into <b>your admin account</b>? This replaces whatever is currently loaded in your account and cannot be undone.</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="btn primary" id="legacyImportBtn" type="button">Import into my account</button>
+        <button class="btn" id="legacyDismissBtn" type="button">Not now</button>
+      </div>
+    </section>
+
+    <section class="card" id="historyCard" style="display:none">
+      <h2>History</h2>
+      <p class="cardsub">Your uploads, edits and exports sync to your account - the newest 40 actions and 4 file sessions are kept, on any device you sign in from.</p>
+      <h3 class="panelhead">File sessions</h3>
+      <div id="snapshotList"></div>
+      <h3 class="panelhead">Activity</h3>
+      <div id="historyList"></div>
+    </section>
+
+    <section class="card" id="accountCard" style="display:none">
+      <h2>Account</h2>
+      <p class="cardsub" id="accountSub"></p>
+      <h3 class="panelhead">Change password</h3>
+      <form id="pwForm" class="panelgrid" autocomplete="off">
+        <div class="field"><label for="pwCurrent">Current password</label><input id="pwCurrent" type="password" required></div>
+        <div class="field"><label for="pwNew">New password (6+ characters)</label><input id="pwNew" type="password" required minlength="6"></div>
+        <div class="field" style="align-self:end"><button class="btn primary" type="submit">Change password</button></div>
+      </form>
+      <p class="panelnote" id="pwNote"></p>
+      <div id="adminArea" style="display:none">
+        <h3 class="panelhead">Users (admin)</h3>
+        <table class="gridlike" id="usersTable"><thead><tr><th>Username</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody id="usersBody"></tbody></table>
+        <h3 class="panelhead">Add a user</h3>
+        <form id="newUserForm" class="panelgrid" autocomplete="off">
+          <div class="field"><label for="nuUsername">Username</label><input id="nuUsername" type="text" required></div>
+          <div class="field"><label for="nuPassword">Password (6+ characters)</label><input id="nuPassword" type="text" required minlength="6"></div>
+          <div class="field"><label for="nuRole">Role</label><select id="nuRole"><option value="member">member</option><option value="admin">admin</option></select></div>
+          <div class="field" style="align-self:end"><button class="btn primary" type="submit">Create user</button></div>
+        </form>
+        <p class="panelnote" id="nuNote"></p>
+      </div>
+    </section>
+
     <section class="card" id="emptyState">
       <h2>Start by adding data</h2>
       <p>Nothing is loaded yet. Upload the vendor/item workbook to build the full comparison (uploading again replaces the loaded workbook; your manual records are kept),

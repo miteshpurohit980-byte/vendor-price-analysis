@@ -114,3 +114,16 @@
 .btn:disabled { opacity: .45; cursor: default; }
 #emptyState p { color: var(--muted); font-size: 14px; line-height: 1.55; margin: 0 0 16px; max-width: 560px; }
 #emptyState .btn { text-decoration: none; }
+
+/* ---------- accounts: badge, banner, panels ---------- */
+.whoami { font-size: 12px; color: var(--muted); align-self: center; white-space: nowrap; }
+.banner { border-left: 4px solid var(--accent); }
+.cardsub { color: var(--muted); font-size: 13px; margin-bottom: 10px; }
+.panelhead { font-size: 13px; font-weight: 700; margin: 16px 0 8px; }
+.panelnote { font-size: 12px; color: var(--muted); margin-top: 8px; }
+.panelgrid { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+.panelgrid .field { min-width: 200px; margin-bottom: 0; }
+.panelgrid select { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; background: var(--card); }
+table.gridlike { width: 100%; border-collapse: collapse; margin-top: 4px; }
+table.gridlike th, table.gridlike td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 13px; }
+table.gridlike th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }

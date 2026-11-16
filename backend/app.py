@@ -4,6 +4,13 @@ The server owns everything the demo needs to explain: session login,
 input validation, Excel parsing, all output calculations and the Excel
 export. The frontend only renders what GET /api/analysis returns.
 
+Two storage modes:
+- Legacy mode (no DATABASE_URL): one shared login from APP_USER/APP_PASS,
+  dataset and records in backend/data/*.json (unchanged original behavior).
+- Account mode (DATABASE_URL set): per-user accounts in the database, each
+  with its own dataset, manual records, snapshots and synced history. The
+  admin is seeded from APP_USER/APP_PASS only when the users table is empty.
+
 Run locally:
     pip install -r requirements.txt
     APP_USER=admin APP_PASS=admin123 SECRET_KEY=change-me python backend/app.py
@@ -17,8 +24,12 @@ Neither file is committed to git.
 import io
 import json
 import os
+import secrets
+import time
+from urllib.parse import urlparse
 
 from flask import Flask, jsonify, request, send_file, send_from_directory, session
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from transform import (build_xlsx, compute_rows, compute_stats, parse_input_aoa,
                        validate_record, vendor_summary)
@@ -28,6 +39,8 @@ FRONTEND = os.path.normpath(os.path.join(BASE, '..', 'frontend'))
 DATA_FILE = os.path.join(BASE, 'data', 'items.json')
 RECORDS_FILE = os.path.join(BASE, 'data', 'records.json')
 
+ACCOUNT_MODE = bool(os.environ.get('DATABASE_URL'))
+
 app = Flask(__name__, static_folder=FRONTEND, static_url_path='')
 app.secret_key = os.environ.get('SECRET_KEY', 'dev-only-change-me')
 app.config.update(
@@ -35,6 +48,7 @@ app.config.update(
     SESSION_COOKIE_SAMESITE='Lax',
     SESSION_COOKIE_SECURE=os.environ.get('COOKIE_SECURE') == '1',
     PERMANENT_SESSION_LIFETIME=28800,
+    MAX_CONTENT_LENGTH=16 * 1024 * 1024,  # uploads are small workbooks; reject junk early
 )
 APP_USER = os.environ.get('APP_USER', 'admin')
 APP_PASS = os.environ.get('APP_PASS', 'admin123')
@@ -42,56 +56,143 @@ APP_PASS = os.environ.get('APP_PASS', 'admin123')
 PERIOD1 = '2025'
 PERIOD2 = 'Aug 2026'
 
+if ACCOUNT_MODE:
+    import db as store
+    store.init_db()
+    store.bootstrap_admin(APP_USER, generate_password_hash(APP_PASS))
 
-def authed():
-    return bool(session.get('auth'))
+# Login throttle: 5 failures on a username locks it for 60 seconds.
+# In-memory is fine for a single-instance free deployment.
+_login_fails = {}
+_THROTTLE_AFTER = 5
+_THROTTLE_SECONDS = 60
+
+
+def _throttled(username):
+    fails, until = _login_fails.get(username, (0, 0))
+    return time.time() < until
+
+
+def _note_login_fail(username):
+    fails, _ = _login_fails.get(username, (0, 0))
+    fails += 1
+    until = time.time() + _THROTTLE_SECONDS if fails >= _THROTTLE_AFTER else 0
+    _login_fails[username] = (fails, until)
+
+
+def _note_login_ok(username):
+    _login_fails.pop(username, None)
+
+
+# ---------- auth / CSRF ----------
+
+def current_user():
+    """Account mode: the re-read user row (revocation-safe). Legacy mode: a
+    shim when the shared session is authenticated. None when signed out."""
+    if not ACCOUNT_MODE:
+        if session.get('auth'):
+            return {'id': None, 'username': APP_USER, 'role': 'admin', 'legacy': True}
+        return None
+    uid = session.get('uid')
+    if not uid:
+        return None
+    user = store.get_user(store.db(), uid)
+    # Re-read per request: disabling or a password change (pw_version bump)
+    # revokes live sessions immediately.
+    if not user or user.disabled or user.pw_version != session.get('pwv'):
+        session.clear()
+        return None
+    return {'id': user.id, 'username': user.username, 'role': user.role,
+            'legacy': False}
 
 
 def require_auth():
-    if not authed():
+    if not current_user():
         return jsonify({'error': 'authentication required'}), 401
     return None
 
 
-def load_dataset():
+def require_admin(user):
+    if user['role'] != 'admin':
+        return jsonify({'error': 'admin only'}), 403
+    return None
+
+
+def _origin_ok():
+    origin = request.headers.get('Origin') or request.headers.get('Referer')
+    if not origin:
+        return True  # non-browser clients; the session-bound token still gates
+    return urlparse(origin).netloc == request.host
+
+
+def csrf_protect():
+    """Mutating routes: custom-header marker + Origin/Referer host match.
+    Authenticated mutations additionally need the session-bound token that
+    /api/ping hands out (login itself has no session yet)."""
+    if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
+        return jsonify({'error': 'forbidden'}), 403
+    if not _origin_ok():
+        return jsonify({'error': 'forbidden'}), 403
+    if request.endpoint not in ('login',):
+        if request.headers.get('X-CSRF-Token') != session.get('csrf'):
+            return jsonify({'error': 'forbidden'}), 403
+    return None
+
+
+# ---------- storage dispatch (files in legacy mode, DB rows in account mode) ----------
+
+def load_dataset(user):
+    if ACCOUNT_MODE:
+        return store.load_dataset(user['id'])
     if not os.path.exists(DATA_FILE):
         return None
     with open(DATA_FILE) as f:
         return json.load(f)
 
 
-def save_dataset(ds):
+def save_dataset(user, ds):
+    if ACCOUNT_MODE:
+        store.save_dataset(user['id'], ds)
+        return
     os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
     with open(DATA_FILE, 'w') as f:
         json.dump(ds, f)
 
 
-def load_records():
+def load_records(user):
+    if ACCOUNT_MODE:
+        return store.load_records(user['id'])
     if os.path.exists(RECORDS_FILE):
         with open(RECORDS_FILE) as f:
             return json.load(f)
     return []
 
 
-def save_records(recs):
+def save_records(user, recs):
+    # Only legacy mode rewrites the whole list; account mode mutates per row.
     os.makedirs(os.path.dirname(RECORDS_FILE), exist_ok=True)
     with open(RECORDS_FILE, 'w') as f:
         json.dump(recs, f)
 
 
-def current_rows():
-    ds = load_dataset()
+def log_history(user, action, detail=''):
+    if ACCOUNT_MODE and not user['legacy']:
+        store.add_history(user['id'], action, detail)
+
+
+def current_rows(user):
+    ds = load_dataset(user)
     items = ds['items'] if ds else []
     rows = compute_rows(items)
-    for rec in load_records():
+    for rec in load_records(user):
         row, err = validate_record(rec)
         if row:
             rows.append(row)
     return rows, ds
 
 
-def analysis_payload():
-    rows, ds = current_rows()
+def analysis_payload(user):
+    rows, ds = current_rows(user)
     items = ds['items'] if ds else []
     stats = compute_stats(rows)
     summary = vendor_summary(items, rows)
@@ -104,7 +205,10 @@ def analysis_payload():
         'rows': rows,
         'stats': stats,
         'vendorSummary': summary,
-        'records': load_records(),
+        'records': load_records(user),
+        'mode': 'accounts' if ACCOUNT_MODE else 'legacy',
+        'username': user['username'],
+        'role': user['role'],
     }
 
 
@@ -115,15 +219,47 @@ def index():
 
 @app.route('/api/ping')
 def ping():
-    return jsonify({'backend': True, 'authed': authed()})
+    user = current_user()
+    if user and not session.get('csrf'):
+        session['csrf'] = secrets.token_hex(16)
+    return jsonify({'backend': True, 'authed': bool(user),
+                    'mode': 'accounts' if ACCOUNT_MODE else 'legacy',
+                    'username': user['username'] if user else None,
+                    'role': user['role'] if user else None,
+                    'csrf': session.get('csrf') if user else None})
 
 
 @app.route('/api/login', methods=['POST'])
 def login():
+    denied = csrf_protect()
+    if denied:
+        return denied
     body = request.get_json(silent=True) or {}
-    if body.get('username') == APP_USER and body.get('password') == APP_PASS:
-        session['auth'] = True
-        return jsonify({'ok': True})
+    username = str(body.get('username', '')).strip()
+    password = str(body.get('password', ''))
+    if not username or not password:
+        return jsonify({'error': 'invalid credentials'}), 401
+    if _throttled(username):
+        return jsonify({'error': 'too many attempts - try again shortly'}), 429
+    if ACCOUNT_MODE:
+        u = store.get_user_by_name(store.db(), username)
+        ok = u and not u.disabled and check_password_hash(u.password_hash, password)
+        if ok:
+            session.clear()
+            session['uid'] = u.id
+            session['pwv'] = u.pw_version
+            session['csrf'] = secrets.token_hex(16)
+            _note_login_ok(username)
+            return jsonify({'ok': True})
+    else:
+        ok = username == APP_USER and password == APP_PASS
+        if ok:
+            session.clear()
+            session['auth'] = True
+            session['csrf'] = secrets.token_hex(16)
+            _note_login_ok(username)
+            return jsonify({'ok': True})
+    _note_login_fail(username)
     return jsonify({'error': 'invalid credentials'}), 401
 
 
@@ -138,14 +274,15 @@ def analysis():
     denied = require_auth()
     if denied:
         return denied
-    return jsonify(analysis_payload())
+    return jsonify(analysis_payload(current_user()))
 
 
 @app.route('/api/upload', methods=['POST'])
 def upload():
-    denied = require_auth()
+    denied = require_auth() or csrf_protect()
     if denied:
         return denied
+    user = current_user()
     f = request.files.get('file')
     if not f or not f.filename:
         return jsonify({'error': 'no file uploaded'}), 400
@@ -156,47 +293,70 @@ def upload():
         aoa = [list(r) for r in sheet.iter_rows(values_only=True)]
         items = parse_input_aoa(aoa)
     except Exception:
-        return jsonify({'error': 'could not read that file - upload the "Vendor/Item statistics" workbook'}) , 400
+        return jsonify({'error': 'could not read that file - upload the "Vendor/Item statistics" workbook'}), 400
     if not items:
         return jsonify({'error': 'no item rows found in that file'}), 400
-    save_dataset({'source': f.filename, 'period1': PERIOD1, 'period2': PERIOD2, 'items': items})
-    return jsonify(analysis_payload())
+    ds = {'source': f.filename, 'period1': PERIOD1, 'period2': PERIOD2, 'items': items}
+    save_dataset(user, ds)
+    if ACCOUNT_MODE:
+        store.add_snapshot(user['id'], f.filename,
+                           {'source': f.filename, 'items': items,
+                            'records': load_records(user)})
+        log_history(user, 'upload', f.filename)
+    return jsonify(analysis_payload(user))
 
 
 @app.route('/api/records', methods=['POST'])
 def add_record():
-    denied = require_auth()
+    denied = require_auth() or csrf_protect()
     if denied:
         return denied
+    user = current_user()
     rec = request.get_json(silent=True) or {}
     row, err = validate_record(rec)
     if err:
         return jsonify({'error': err}), 400
-    recs = load_records()
-    recs.append({k: rec.get(k) for k in ('vendor', 'account', 'item', 'product', 'unit', 'qty', 'purchase', 'price1')})
-    save_records(recs)
-    return jsonify(analysis_payload())
+    clean = {k: rec.get(k) for k in ('vendor', 'account', 'item', 'product',
+                                     'unit', 'qty', 'purchase', 'price1')}
+    if ACCOUNT_MODE:
+        store.add_record(user['id'], clean)
+        log_history(user, 'record-add', '%s - %s' % (rec.get('vendor'), rec.get('item')))
+    else:
+        recs = load_records(user)
+        recs.append(clean)
+        save_records(user, recs)
+    return jsonify(analysis_payload(user))
 
 
 @app.route('/api/records/<int:i>', methods=['DELETE'])
 def delete_record(i):
-    denied = require_auth()
+    denied = require_auth() or csrf_protect()
     if denied:
         return denied
-    recs = load_records()
-    if 0 <= i < len(recs):
-        recs.pop(i)
-        save_records(recs)
-    return jsonify(analysis_payload())
+    user = current_user()
+    if ACCOUNT_MODE:
+        store.delete_record(user['id'], i)
+        log_history(user, 'record-delete', '#%d' % (i + 1))
+    else:
+        recs = load_records(user)
+        if 0 <= i < len(recs):
+            recs.pop(i)
+            save_records(user, recs)
+    return jsonify(analysis_payload(user))
 
 
 @app.route('/api/records', methods=['DELETE'])
 def clear_records():
-    denied = require_auth()
+    denied = require_auth() or csrf_protect()
     if denied:
         return denied
-    save_records([])
-    return jsonify(analysis_payload())
+    user = current_user()
+    if ACCOUNT_MODE:
+        store.clear_records(user['id'])
+        log_history(user, 'records-clear', '')
+    else:
+        save_records(user, [])
+    return jsonify(analysis_payload(user))
 
 
 @app.route('/api/download')
@@ -204,15 +364,239 @@ def download():
     denied = require_auth()
     if denied:
         return denied
-    rows, ds = current_rows()
+    user = current_user()
+    rows, ds = current_rows(user)
     if not rows:
         return jsonify({'error': 'nothing to export yet'}), 400
     tmp = os.path.join(BASE, 'data', 'export.xlsx')
     items = ds['items'] if ds else []
     build_xlsx(rows, tmp, summary=vendor_summary(items, rows))
+    log_history(user, 'export', '%d rows' % len(rows))
     return send_file(tmp, as_attachment=True,
                      download_name='Vendor_Price_Analysis_Aug2026_vs_2025.xlsx',
                      mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+# ---------- account mode only: history, snapshots, account & admin ----------
+
+def _accounts_only():
+    if not ACCOUNT_MODE:
+        return jsonify({'error': 'not available in legacy mode'}), 404
+    return None
+
+
+@app.route('/api/history')
+def history():
+    denied = _accounts_only() or require_auth()
+    if denied:
+        return denied
+    user = current_user()
+    return jsonify({'entries': store.list_history(user['id']),
+                    'snapshots': store.list_snapshots(user['id'])})
+
+
+@app.route('/api/snapshots/<int:snap_id>/restore', methods=['POST'])
+def restore_snapshot(snap_id):
+    denied = _accounts_only() or require_auth() or csrf_protect()
+    if denied:
+        return denied
+    user = current_user()
+    snap = store.get_snapshot(user['id'], snap_id)
+    if not snap:
+        return jsonify({'error': 'snapshot not found'}), 404
+    data = snap.data or {}
+    save_dataset(user, {'source': data.get('source'), 'period1': PERIOD1,
+                        'period2': PERIOD2, 'items': data.get('items', [])})
+    # Restore the manual records captured with the snapshot (legacy records included).
+    store.clear_records(user['id'])
+    for rec in data.get('records', []):
+        store.add_record(user['id'], rec)
+    log_history(user, 'snapshot-restore', snap.label or '')
+    return jsonify(analysis_payload(user))
+
+
+@app.route('/api/account/password', methods=['POST'])
+def change_password():
+    denied = _accounts_only() or require_auth() or csrf_protect()
+    if denied:
+        return denied
+    user = current_user()
+    body = request.get_json(silent=True) or {}
+    current = str(body.get('current', ''))
+    new = str(body.get('new', ''))
+    if len(new) < 6:
+        return jsonify({'error': 'new password must be at least 6 characters'}), 400
+    s = store.db()
+    u = store.get_user(s, user['id'])
+    if not check_password_hash(u.password_hash, current):
+        return jsonify({'error': 'current password is wrong'}), 403
+    u.password_hash = generate_password_hash(new)
+    u.pw_version += 1  # revokes every OTHER session of this user
+    s.commit()
+    session['pwv'] = u.pw_version  # this session stays signed in
+    log_history(user, 'password-change', '')
+    return jsonify({'ok': True})
+
+
+def _user_json(u):
+    return {'id': u.id, 'username': u.username, 'role': u.role,
+            'disabled': bool(u.disabled), 'created_at': u.created_at}
+
+
+@app.route('/api/admin/users')
+def admin_users():
+    denied = _accounts_only() or require_auth()
+    if denied:
+        return denied
+    user = current_user()
+    denied = require_admin(user)
+    if denied:
+        return denied
+    from sqlalchemy import select
+    users = store.db().execute(select(store.User).order_by(store.User.id)).scalars().all()
+    return jsonify({'users': [_user_json(u) for u in users]})
+
+
+@app.route('/api/admin/users', methods=['POST'])
+def admin_create_user():
+    denied = _accounts_only() or require_auth() or csrf_protect()
+    if denied:
+        return denied
+    user = current_user()
+    denied = require_admin(user)
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    username = str(body.get('username', '')).strip()
+    password = str(body.get('password', ''))
+    role = 'admin' if body.get('role') == 'admin' else 'member'
+    if not username or len(password) < 6:
+        return jsonify({'error': 'username required and password at least 6 characters'}), 400
+    s = store.db()
+    if store.get_user_by_name(s, username):
+        return jsonify({'error': 'username already exists'}), 409
+    u = store.User(username=username, password_hash=generate_password_hash(password),
+                   role=role, pw_version=1, created_at=int(time.time() * 1000))
+    s.add(u)
+    s.commit()
+    log_history(user, 'user-create', username)
+    return jsonify({'ok': True, 'user': _user_json(u)})
+
+
+def _admin_target(user, uid):
+    s = store.db()
+    target = store.get_user(s, uid)
+    if not target:
+        return None, (jsonify({'error': 'user not found'}), 404)
+    if target.id == user['id']:
+        return None, (jsonify({'error': 'use the account panel for your own account'}), 400)
+    return target, None
+
+
+@app.route('/api/admin/users/<int:uid>/disable', methods=['POST'])
+def admin_disable_user(uid):
+    denied = _accounts_only() or require_auth() or csrf_protect()
+    if denied:
+        return denied
+    user = current_user()
+    denied = require_admin(user)
+    if denied:
+        return denied
+    target, err = _admin_target(user, uid)
+    if err:
+        return err
+    target.disabled = True  # live sessions of this user are revoked on next request
+    store.db().commit()
+    log_history(user, 'user-disable', target.username)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/admin/users/<int:uid>/enable', methods=['POST'])
+def admin_enable_user(uid):
+    denied = _accounts_only() or require_auth() or csrf_protect()
+    if denied:
+        return denied
+    user = current_user()
+    denied = require_admin(user)
+    if denied:
+        return denied
+    target, err = _admin_target(user, uid)
+    if err:
+        return err
+    target.disabled = False
+    store.db().commit()
+    log_history(user, 'user-enable', target.username)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/admin/users/<int:uid>/reset-password', methods=['POST'])
+def admin_reset_password(uid):
+    denied = _accounts_only() or require_auth() or csrf_protect()
+    if denied:
+        return denied
+    user = current_user()
+    denied = require_admin(user)
+    if denied:
+        return denied
+    target, err = _admin_target(user, uid)
+    if err:
+        return err
+    body = request.get_json(silent=True) or {}
+    new = str(body.get('password', ''))
+    if len(new) < 6:
+        return jsonify({'error': 'password must be at least 6 characters'}), 400
+    target.password_hash = generate_password_hash(new)
+    target.pw_version += 1  # revokes that user's live sessions
+    store.db().commit()
+    log_history(user, 'user-reset-password', target.username)
+    return jsonify({'ok': True})
+
+
+# Legacy one-way import: adopt the server's old file-based data into the
+# signed-in ADMIN's account. Admin-only; the frontend requires an explicit
+# confirmation, and the banner is only offered to admins.
+@app.route('/api/legacy/status')
+def legacy_status():
+    denied = _accounts_only() or require_auth()
+    if denied:
+        return denied
+    user = current_user()
+    available = (user['role'] == 'admin'
+                 and os.path.exists(DATA_FILE))
+    return jsonify({'available': bool(available)})
+
+
+@app.route('/api/legacy/import', methods=['POST'])
+def legacy_import():
+    denied = _accounts_only() or require_auth() or csrf_protect()
+    if denied:
+        return denied
+    user = current_user()
+    denied = require_admin(user)
+    if denied:
+        return denied
+    if not os.path.exists(DATA_FILE):
+        return jsonify({'error': 'no legacy data on the server'}), 404
+    with open(DATA_FILE) as f:
+        ds = json.load(f)
+    save_dataset(user, ds)
+    recs = []
+    if os.path.exists(RECORDS_FILE):
+        with open(RECORDS_FILE) as f:
+            recs = json.load(f)
+    store.clear_records(user['id'])
+    for rec in recs:
+        store.add_record(user['id'], rec)
+    store.add_snapshot(user['id'], 'legacy import: %s' % (ds.get('source') or 'server data'),
+                       {'source': ds.get('source'), 'items': ds.get('items', []),
+                        'records': recs})
+    log_history(user, 'legacy-import', ds.get('source') or '')
+    return jsonify(analysis_payload(user))
+
+
+@app.errorhandler(413)
+def too_large(_e):
+    return jsonify({'error': 'file too large (16 MB max)'}), 413
 
 
 if __name__ == '__main__':
