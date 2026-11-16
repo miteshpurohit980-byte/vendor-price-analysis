@@ -31,8 +31,10 @@ from urllib.parse import urlparse
 from flask import Flask, jsonify, request, send_file, send_from_directory, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from transform import (build_xlsx, compute_rows, compute_stats, parse_input_aoa,
-                       validate_record, vendor_summary)
+from transform import (aggregate, build_xlsx, compute_multi, compute_rows,
+                       compute_stats, flat_to_pdata, multi_to_flat_rows,
+                       parse_input_aoa, parse_workbook, period_end_key,
+                       validate_record, vendor_aggregate, vendor_summary)
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 FRONTEND = os.path.normpath(os.path.join(BASE, '..', 'frontend'))
@@ -181,6 +183,45 @@ def log_history(user, action, detail=''):
         store.add_history(user['id'], action, detail)
 
 
+def _manual_as_items(recs, n_periods):
+    """Historic manual records (2-period: qty/purchase + baseline price1) map to
+    pdata items: their purchase sits in the LAST period, their price1 is the
+    price in every other period - so any anchor choice reproduces their
+    original comparison. Read-only legacy; no new records can be added."""
+    out = []
+    for rec in recs:
+        row, err = validate_record(rec)
+        if not row:
+            continue
+        pdata = [{'qty': 0, 'unit': row['unit'], 'purchase': 0} for _ in range(n_periods)]
+        pdata[-1] = {'qty': row['qty'], 'unit': row['unit'], 'purchase': row['purchase']}
+        if row['price1']:
+            for d in pdata[:-1]:
+                d['qty'] = row['qty']
+                d['purchase'] = row['qty'] * row['price1']
+        out.append({'account': row['account'], 'vendor': row['vendor'] + ' (manual)',
+                    'item': row['item'], 'product': row['product'], 'pdata': pdata,
+                    '_manual': True})
+    return out
+
+
+def _comparison(user):
+    """Shared multi-period comparison state for analysis/export."""
+    ds = load_dataset(user)
+    periods, items = flat_to_pdata(ds)
+    sel = (ds.get('selection') if ds else None) or {'years': [], 'anchor': None}
+    years = [y for y in sel.get('years', []) if y in {p['id'] for p in periods}]
+    anchor = sel.get('anchor') if sel.get('anchor') in {p['id'] for p in periods} else None
+    items = items + _manual_as_items(load_records(user), max(len(periods), 2))
+    if not years:
+        return ds, periods, years, anchor, [], {}
+    if len(years) == 1:
+        anchor = years[0]  # single-period view: anchor to itself, no comparison
+    rows, meta = compute_multi(items, periods, years, anchor)
+    per_year = {pid: aggregate(rows, pid) for pid in years if pid != anchor}
+    return ds, periods, years, anchor, rows, per_year
+
+
 def current_rows(user):
     ds = load_dataset(user)
     items = ds['items'] if ds else []
@@ -193,24 +234,51 @@ def current_rows(user):
 
 
 def analysis_payload(user):
-    rows, ds = current_rows(user)
-    items = ds['items'] if ds else []
-    stats = compute_stats(rows)
-    summary = vendor_summary(items, rows)
-    stats['vendorsTotal'] = len(summary)
-    stats['vendorsActive'] = sum(1 for v in summary.values() if v['items'] > 0)
+    ds, periods, years, anchor, rows, per_year = _comparison(user)
+    latest = None
+    cmp_ids = [pid for pid in years if pid != anchor]
+    if cmp_ids:
+        latest = max(cmp_ids, key=lambda pid: period_end_key(next(p for p in periods if p['id'] == pid)))
+    vendors = {pid: vendor_aggregate(rows, pid) for pid in cmp_ids}
     return {
         'source': ds['source'] if ds else None,
-        'period1': ds.get('period1', PERIOD1) if ds else PERIOD1,
-        'period2': ds.get('period2', PERIOD2) if ds else PERIOD2,
+        'periods': [{'id': p['id'], 'label': p['label'], 'range': p['range']} for p in periods],
+        'selection': {'years': years, 'anchor': anchor},
+        'view': ('setup' if not years else ('single' if not cmp_ids else 'compare')),
+        'latest': latest,
+        'headline': per_year.get(latest) if latest else None,
+        'perYear': per_year,
+        'vendors': vendors,
         'rows': rows,
-        'stats': stats,
-        'vendorSummary': summary,
         'records': load_records(user),
         'mode': 'accounts' if ACCOUNT_MODE else 'legacy',
         'username': user['username'],
         'role': user['role'],
     }
+
+
+@app.route('/api/selection', methods=['PUT'])
+def put_selection():
+    denied = require_auth() or csrf_protect()
+    if denied:
+        return denied
+    user = current_user()
+    ds = load_dataset(user)
+    if not ds:
+        return jsonify({'error': 'no workbook loaded'}), 400
+    periods, _ = flat_to_pdata(ds)
+    valid = {p['id'] for p in periods}
+    body = request.get_json(silent=True) or {}
+    years = [y for y in (body.get('years') or []) if y in valid]
+    anchor = body.get('anchor')
+    if anchor not in valid or anchor not in years:
+        anchor = None
+    if len(years) < 2:
+        anchor = None  # single-period view needs no anchor
+    ds['selection'] = {'years': years, 'anchor': anchor}
+    save_dataset(user, ds)
+    log_history(user, 'selection', '%d periods, anchor %s' % (len(years), anchor or '-'))
+    return jsonify(analysis_payload(user))
 
 
 @app.route('/')
@@ -296,16 +364,17 @@ def upload():
         wb = load_workbook(io.BytesIO(f.read()), data_only=True)
         sheet = wb['Input'] if 'Input' in wb.sheetnames else wb[wb.sheetnames[0]]
         aoa = [list(r) for r in sheet.iter_rows(values_only=True)]
-        items = parse_input_aoa(aoa)
+        periods, items = parse_workbook(aoa)
     except Exception:
         return jsonify({'error': 'could not read that file - upload the "Vendor/Item statistics" workbook'}), 400
     if not items:
         return jsonify({'error': 'no item rows found in that file'}), 400
-    ds = {'source': f.filename, 'period1': PERIOD1, 'period2': PERIOD2, 'items': items}
+    ds = {'source': f.filename, 'periods': periods, 'items': items,
+          'selection': {'years': [], 'anchor': None}}
     save_dataset(user, ds)
     if ACCOUNT_MODE:
         store.add_snapshot(user['id'], f.filename,
-                           {'source': f.filename, 'items': items,
+                           {'source': f.filename, 'periods': periods, 'items': items,
                             'records': load_records(user)})
         log_history(user, 'upload', f.filename)
     return jsonify(analysis_payload(user))
@@ -370,15 +439,22 @@ def download():
     if denied:
         return denied
     user = current_user()
-    rows, ds = current_rows(user)
-    if not rows:
+    ds, periods, years, anchor, rows, per_year = _comparison(user)
+    if not rows or not per_year:
+        return jsonify({'error': 'nothing to export yet - select comparison periods first'}), 400
+    plabel = {p['id']: p['label'] for p in periods}
+    latest = max(per_year, key=lambda pid: period_end_key(next(p for p in periods if p['id'] == pid)))
+    anchor_label = plabel.get(anchor, 'anchor')
+    latest_label = plabel.get(latest, 'latest')
+    flat = multi_to_flat_rows(rows, latest, anchor_label, latest_label)
+    if not flat:
         return jsonify({'error': 'nothing to export yet'}), 400
     tmp = os.path.join(BASE, 'data', 'export.xlsx')
-    items = ds['items'] if ds else []
-    build_xlsx(rows, tmp, summary=vendor_summary(items, rows))
-    log_history(user, 'export', '%d rows' % len(rows))
+    build_xlsx(flat, tmp, period1=anchor_label, period2=latest_label)
+    log_history(user, 'export', '%d rows, %s vs %s' % (len(flat), latest_label, anchor_label))
     return send_file(tmp, as_attachment=True,
-                     download_name='Vendor_Price_Analysis_Aug2026_vs_2025.xlsx',
+                     download_name='Purchase_Price_Analysis_%s_vs_%s.xlsx' % (
+                         latest_label.replace(' ', '_'), anchor_label.replace(' ', '_')),
                      mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 

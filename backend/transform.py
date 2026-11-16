@@ -213,6 +213,40 @@ REMARK_COLORS = {'Loss': 'C00000', 'Profit': '008000', 'No change': '808080',
                  'No 2025 comparison': '808080'}
 
 
+def multi_to_flat_rows(rows, latest_pid, anchor_label, latest_label):
+    """Convert compute_multi rows for one comparison year into the legacy
+    flat-row shape build_xlsx expects, so export keeps working."""
+    out = []
+    for r in rows:
+        y = r['years'].get(latest_pid) or {}
+        if y.get('flag') in ('not_bought_cmp', 'excluded') and y.get('qty', 0) == 0:
+            continue  # not purchased in the export year: invisible per spec
+        if r.get('anchor_price') is None:
+            remarks = 'No %s price' % anchor_label
+        elif y.get('flag') == 'unit_mismatch':
+            remarks = 'Unit changed'
+        elif y.get('flag') in ('no_price_cmp', 'not_bought_cmp'):
+            remarks = 'Not bought in %s' % latest_label
+        elif y.get('impact') is None:
+            remarks = 'No %s price' % anchor_label
+        elif y['impact'] > 0:
+            remarks = 'Loss'
+        elif y['impact'] < 0:
+            remarks = 'Profit'
+        else:
+            remarks = 'No change'
+        out.append({
+            'account': r['account'], 'vendor': r['vendor'], 'item': r['item'],
+            'product': r['product'],
+            'qty': y.get('qty') or 0, 'unit': y.get('unit') or r['anchor_unit'],
+            'purchase': y.get('purchase') or 0,
+            'price1': r['anchor_price'] or 0, 'price2': y.get('price'),
+            'diff': y.get('impact') or 0, 'pct': y.get('pct'),
+            'remarks': remarks, '_flag': None,
+        })
+    return out
+
+
 def build_xlsx(rows, path, summary=None, period1='2025', period2='Aug 2026'):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font
@@ -261,3 +295,257 @@ def build_xlsx(rows, path, summary=None, period1='2025', period2='Aug 2026'):
             if ws2.cell(row=i, column=8).value:
                 ws2.cell(row=i, column=8).font = Font(color='808080', italic=True)
     wb.save(path)
+
+
+# ==================== multi-period engine (Purchase Price Analysis) ====================
+# The workbook holds N periods as "Period N: <date range>" labels above the
+# vendor blocks, each with its own Quantity/Unit/Purchase column group. The
+# user selects how many periods to compare, which ones, and an anchor period;
+# every other selected period is compared against the anchor.
+import re as _re
+
+_PERIOD_RE = _re.compile(r'Period\s*(\d+)\s*:\s*(.+)', _re.IGNORECASE)
+
+
+def period_label(rng):
+    """Short label from a date range: the year of the end date, with the month
+    when the range covers less than a full year (e.g. 'Aug 2026')."""
+    m = _re.findall(r'(\d{2})-(\d{2})-(\d{4})', rng or '')
+    if len(m) >= 2:
+        (d1, m1, y1), (d2, m2, y2) = m[0], m[-1]
+        if y1 == y2 and (d1, m1, d2, m2) == ('01', '01', '31', '12'):
+            return y2
+        months = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug',
+                  'Sep', 'Oct', 'Nov', 'Dec']
+        if y1 == y2 and m1 == m2:
+            return '%s %s' % (months[int(m2)], y2)
+        return '%s %s - %s %s' % (months[int(m1)], y1, months[int(m2)], y2)
+    return rng.strip() or 'Period'
+
+
+def detect_periods(aoa):
+    """Find the 'Period N: <date range>' labels above the first vendor block."""
+    periods = []
+    for row in aoa:
+        if not row:
+            continue
+        first = row[0]
+        if isinstance(first, str) and first.startswith('Vendor account'):
+            break
+        for ci, cell in enumerate(row):
+            if not isinstance(cell, str):
+                continue
+            m = _PERIOD_RE.search(cell)
+            if m:
+                periods.append({'id': 'p%s' % m.group(1), 'n': int(m.group(1)),
+                                'label': period_label(m.group(2).strip()),
+                                'range': m.group(2).strip(), 'col': ci})
+    periods.sort(key=lambda p: p['col'])
+    return periods
+
+
+def detect_column_groups(aoa):
+    """Quantity/Unit/Purchase column groups from a vendor block header row."""
+    for row in aoa:
+        if not row or row[0] != 'Item number':
+            continue
+        qty_cols, unit_cols, pur_cols = [], [], []
+        for ci, cell in enumerate(row):
+            if not isinstance(cell, str):
+                continue
+            t = cell.strip().lower()
+            if t in ('quantity', 'qty'):
+                qty_cols.append(ci)
+            elif t == 'unit':
+                unit_cols.append(ci)
+            elif t == 'purchase':
+                pur_cols.append(ci)
+        groups = []
+        for i in range(min(len(qty_cols), len(pur_cols))):
+            unit = unit_cols[i] if i < len(unit_cols) else None
+            groups.append((qty_cols[i], unit, pur_cols[i]))
+        return groups
+    return []
+
+
+def parse_workbook(aoa):
+    """Parse the whole Input sheet into (periods, items); each item carries one
+    pdata entry ({'qty','unit','purchase'}) per detected period."""
+    periods = detect_periods(aoa)
+    groups = detect_column_groups(aoa)
+    if not groups:
+        groups = [(2, 3, 4), (5, 8, 9)]  # legacy reference layout fallback
+    if not periods:
+        periods = [{'id': 'p1', 'n': 1, 'label': '2025',
+                    'range': '01-01-2025 to 31-12-2025', 'col': 2},
+                   {'id': 'p2', 'n': 2, 'label': 'Aug 2026',
+                    'range': '01-08-2026 to 31-08-2026', 'col': 5}][:len(groups)]
+    n = min(len(periods), len(groups))
+    if len(groups) > len(periods):
+        for i in range(len(periods), len(groups)):
+            periods.append({'id': 'p%d' % (i + 1), 'n': i + 1,
+                            'label': 'Period %d' % (i + 1), 'range': '',
+                            'col': groups[i][0]})
+        n = len(groups)
+    periods = periods[:n]
+    groups = groups[:n]
+
+    items = []
+    acct = None
+    name = None
+    for row in aoa:
+        row = list(row) + [None] * max(0, (2 + 3 * n) - len(row))
+        a, b = row[0], row[1]
+        if isinstance(a, str) and a.startswith('Vendor account'):
+            acct = a.split(':')[1].strip()
+            name = str(b).split(':', 1)[1].strip() if b is not None and ':' in str(b) else ''
+            continue
+        if a in (None, '', 'Item number', 'Total'):
+            continue
+        if b is None or str(b).strip() == '':
+            continue
+        pdata = []
+        for qc, uc, pc in groups:
+            pdata.append({'qty': _num(row[qc]),
+                          'unit': _str(row[uc]) if uc is not None else '',
+                          'purchase': _num(row[pc])})
+        items.append({'account': acct, 'vendor': name, 'item': str(a).strip(),
+                      'product': '' if b is None else str(b), 'pdata': pdata})
+    return periods, items
+
+
+def flat_to_pdata(ds):
+    """Normalize an old flat dataset ({q1,u1,p1,q2,u2,p2} items + period1/2)
+    into (periods, pdata items) so legacy restores keep working."""
+    if not ds:
+        return [], []
+    items = ds.get('items') or []
+    if items and 'pdata' in items[0]:
+        return ds.get('periods') or [], items
+    p1 = ds.get('period1') or '2025'
+    p2 = ds.get('period2') or 'Aug 2026'
+    periods = [{'id': 'p1', 'n': 1, 'label': p1, 'range': '', 'col': 2},
+               {'id': 'p2', 'n': 2, 'label': p2, 'range': '', 'col': 5}]
+    out = []
+    for it in items:
+        out.append({'account': it.get('account'), 'vendor': it.get('vendor'),
+                    'item': it.get('item'), 'product': it.get('product'),
+                    'pdata': [{'qty': _num(it.get('q1')), 'unit': _str(it.get('u1')),
+                               'purchase': _num(it.get('p1'))},
+                              {'qty': _num(it.get('q2')), 'unit': _str(it.get('u2')),
+                               'purchase': _num(it.get('p2'))}]})
+    return periods, out
+
+
+def compute_multi(items, periods, selected, anchor):
+    """Multi-period comparison against the chosen anchor.
+
+    selected: ordered list of period ids the user picked (anchor included).
+    anchor: the anchor period id.
+    Returns (rows, meta). One row per item bought in at least one selected
+    non-anchor period. Per selected non-anchor period y:
+      price_y = purchase_y / qty_y (only when bought that period)
+      impact_y = (price_y - price_anchor) * qty_y   [+ = extra cost, - = savings]
+      pct_y    = (price_y - price_anchor) / price_anchor  (price-change %)
+    Items with no anchor price get no impact/% (undefined, flagged), items
+    whose unit changed between anchor and y are excluded from impact/%
+    ('unit changed'), sub-paisa noise reads as unchanged.
+    """
+    idx = {p['id']: i for i, p in enumerate(periods)}
+    ai = idx.get(anchor)
+    cmp_ids = [pid for pid in selected if pid != anchor and pid in idx]
+    rows = []
+    for it in items:
+        pdata = it.get('pdata') or []
+        if not _re.match(r'^\d+$', it.get('item') or ''):
+            continue  # service lines (ZC...) out, matching the reference output
+        if ai is None or ai >= len(pdata):
+            continue
+        adata = pdata[ai]
+        aprice = (adata['purchase'] / adata['qty']) if adata['qty'] > 0 else None
+        aunit = (adata['unit'] or '').strip().lower()
+        years = {}
+        bought_any = False
+        for pid in cmp_ids:
+            d = pdata[idx[pid]] if idx[pid] < len(pdata) else {'qty': 0, 'unit': '', 'purchase': 0}
+            qty = d['qty']
+            if qty > 0:
+                bought_any = True
+            price = (d['purchase'] / qty) if qty > 0 else None
+            impact = pct = None
+            flag = None
+            if qty > 0:
+                if aprice is None or aprice <= 0:
+                    flag = 'no_anchor'  # % undefined: no usable anchor price
+                elif aunit and (d['unit'] or '').strip().lower() and (d['unit'] or '').strip().lower() != aunit:
+                    flag = 'unit_changed'
+                else:
+                    diff = price - aprice
+                    if abs(diff) < 0.005:
+                        diff = 0.0
+                    impact = diff * qty
+                    pct = (diff / aprice) if aprice > 0 else None
+            years[pid] = {'qty': qty, 'unit': d['unit'], 'purchase': d['purchase'],
+                          'price': price, 'impact': impact, 'pct': pct, 'flag': flag}
+        if not bought_any:
+            continue
+        rows.append({'account': it['account'], 'vendor': it['vendor'],
+                     'item': it['item'], 'product': it['product'],
+                     'anchor_price': aprice, 'anchor_unit': adata['unit'],
+                     'years': years})
+    meta = {'anchor_price_missing': sum(1 for r in rows if r['anchor_price'] is None or (r['anchor_price'] or 0) <= 0)}
+    return rows, meta
+
+
+def aggregate(rows, pid):
+    """Aggregate for one comparison period: total impact and the
+    baseline-cost-weighted percentage over items WITH a usable anchor price
+    and unchanged unit, plus baseline coverage of that period's spend."""
+    num = den = 0.0
+    spend_in = spend_all = 0.0
+    for r in rows:
+        y = r['years'].get(pid)
+        if not y or y['qty'] <= 0:
+            continue
+        spend_all += y['purchase']
+        if y['impact'] is None:
+            continue
+        spend_in += y['purchase']
+        num += y['impact']
+        den += r['anchor_price'] * y['qty']
+    pct = (num / den) if den > 0 else None
+    coverage = (spend_in / spend_all) if spend_all > 0 else None
+    return {'impact': num, 'pct': pct, 'coverage': coverage,
+            'items': sum(1 for r in rows if r['years'].get(pid, {}).get('impact') is not None)}
+
+
+def vendor_aggregate(rows, pid):
+    """Same aggregate per vendor, for the vendor chart and top-20 table."""
+    out = {}
+    for r in rows:
+        y = r['years'].get(pid)
+        if not y or y['qty'] <= 0:
+            continue
+        v = out.setdefault(r['vendor'], {'impact': 0.0, 'den': 0.0,
+                                         'spend_in': 0.0, 'spend_all': 0.0})
+        v['spend_all'] += y['purchase']
+        if y['impact'] is not None:
+            v['impact'] += y['impact']
+            v['den'] += r['anchor_price'] * y['qty']
+            v['spend_in'] += y['purchase']
+    res = {}
+    for name, v in out.items():
+        res[name] = {'impact': v['impact'],
+                     'pct': (v['impact'] / v['den']) if v['den'] > 0 else None,
+                     'coverage': (v['spend_in'] / v['spend_all']) if v['spend_all'] > 0 else None,
+                     'spend': v['spend_all']}
+    return res
+
+
+def period_end_key(p):
+    """Sort key: end date of the period range (dd-mm-yyyy), for 'latest'."""
+    m = _re.findall(r'(\d{2})-(\d{2})-(\d{4})', p.get('range') or '')
+    if m:
+        d, mo, y = m[-1]
+        return (int(y), int(mo), int(d))
+    return (0, 0, 0)

@@ -180,7 +180,12 @@ def account_suite_a(db_url, label):
 
 
 def account_suite_b(db_url, label):
-    print('--- account mode B (%s) ---' % label)
+    account_suite_b1(db_url, label)
+    account_suite_b2(db_url, label)
+
+
+def account_suite_b1(db_url, label):
+    print('--- account mode B1 (%s) ---' % label)
     appmod, admin = make_client(db_url)
     import db as store
     s1 = appmod.app.test_client()
@@ -218,6 +223,14 @@ def account_suite_b(db_url, label):
     check('%s: epoch-millis timestamps stored' % label,
           all(e['ts'] > 10**12 for e in entries[:3]), entries[:1])
 
+
+def account_suite_b2(db_url, label):
+    print('--- account mode B2 (%s) ---' % label)
+    appmod, admin = make_client(db_url)
+    s1 = appmod.app.test_client()
+    login(admin, 'admin', 'admin123')
+    login(s1, 'member1', 'member456')
+
     # upload flow (small synthetic workbook)
     import io
     from openpyxl import Workbook
@@ -232,6 +245,30 @@ def account_suite_b(db_url, label):
     r = admin.post('/api/upload', data={'file': (buf, 'test.xlsx')},
                    content_type='multipart/form-data', headers=auth_headers(admin))
     check('%s: upload works' % label, r.status_code == 200, r.get_json())
+    # multi-year flow: rows appear only after a selection is stored
+    payload = admin.get('/api/analysis').get_json()
+    check('%s: upload gives periods, no rows before selection' % label,
+          payload['view'] == 'setup' and len(payload['periods']) == 2 and
+          payload['rows'] == [], {'view': payload.get('view')})
+    r = admin.put('/api/selection', json={'years': ['p1', 'p2'], 'anchor': 'p1'},
+                  headers=auth_headers(admin))
+    check('%s: selection PUT works' % label, r.status_code == 200, r.get_json())
+    payload = r.get_json()
+    check('%s: anchor price is p1 price, p2 impact correct' % label,
+          payload['view'] == 'compare' and payload['latest'] == 'p2' and
+          len(payload['rows']) == 1 and
+          abs(payload['rows'][0]['anchor_price'] - 100.0) < 0.01 and
+          abs(payload['rows'][0]['years']['p2']['impact'] - 120.0) < 0.01 and
+          abs(payload['headline']['impact'] - 120.0) < 0.01,
+          payload.get('rows'))
+    check('%s: anchor must be in selected years' % label,
+          admin.put('/api/selection', json={'years': ['p1', 'p2'], 'anchor': 'p9'},
+                    headers=auth_headers(admin)).get_json()['selection']['anchor'] is None)
+    check('%s: single year means single view, no anchor' % label,
+          admin.put('/api/selection', json={'years': ['p2'], 'anchor': 'p2'},
+                    headers=auth_headers(admin)).get_json()['view'] == 'single')
+    admin.put('/api/selection', json={'years': ['p1', 'p2'], 'anchor': 'p1'},
+              headers=auth_headers(admin))
     payload = admin.get('/api/analysis').get_json()
     member_rows = s1.get('/api/analysis').get_json()['rows']
     check('%s: uploaded rows scoped to uploader' % label,
